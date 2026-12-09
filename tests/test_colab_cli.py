@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from clearml_colab_autoscaler.colab_cli import (
+    DEFAULT_LIST_TIMEOUT,
+    DEFAULT_STOP_TIMEOUT,
+    ColabAllocationError,
+    ColabCLI,
+    ColabTimeoutError,
+    ColabTransientError,
+    parse_sessions,
+)
+
+SESSIONS = """
+[colab] A new version of google-colab-cli is available.
+
+[cml-colab-l4-a1b2c3] ep123 | Hardware: L4 | Shape: standard | Variant: GPU
+[manual-l4] ep999 | Hardware: L4 | Shape: highmem | Variant: GPU
+
+[colab] No active sessions found on server.
+"""
+
+
+class FakeProc:
+    def __init__(
+        self,
+        stdout: str = "",
+        stderr: str = "",
+        code: int = 0,
+        *,
+        timeout_once: bool = False,
+    ) -> None:
+        self.pid = 4321
+        self.returncode = code
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timeout_once = timeout_once
+        self.communicate_timeouts: list[float | None] = []
+        self.killed = False
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        self.communicate_timeouts.append(timeout)
+        if self.timeout_once:
+            self.timeout_once = False
+            raise subprocess.TimeoutExpired(cmd="colab", timeout=timeout or 0)
+        return self.stdout, self.stderr
+
+    def poll(self) -> int | None:
+        # A timed-out child is still alive until the caller kills the group.
+        if self.killed:
+            return self.returncode
+        if self.timeout_once or self.communicate_timeouts:
+            return None
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode if self.returncode is not None else 0
+
+
+def test_parser_ignores_banners_and_blank_lines() -> None:
+    sessions = parse_sessions(SESSIONS)
+    assert [session.name for session in sessions] == ["cml-colab-l4-a1b2c3", "manual-l4"]
+    assert sessions[0].hardware == "L4"
+    assert sessions[0].endpoint_id == "ep123"
+    assert sessions[0].shape == "standard"
+    assert sessions[0].variant == "GPU"
+    assert sessions[1].hardware == "L4"
+
+
+def test_empty_success_banner_is_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stdout="[colab] No active sessions found on server.\n", code=0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    assert ColabCLI().list_sessions() == []
+    assert proc.communicate_timeouts == [DEFAULT_LIST_TIMEOUT]
+
+
+def test_nonzero_sessions_is_transient_not_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stderr="SSLEOFError: connection dropped", code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabTransientError, match="SSLEOFError"):
+        ColabCLI().list_sessions()
+
+
+def test_create_session_has_no_kill_timeout_and_disables_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, object] = {}
+
+    def popen(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return FakeProc(stdout="[colab] Session READY.\n", code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    result = ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+    assert result.returncode == 0
+    assert seen["cmd"] == ["colab", "--auth=adc", "new", "-s", "cml-colab-l4-abc123", "--gpu", "L4"]
+    assert seen["env"]["COLAB_CLI_ASSIGN_RETRIES"] == "0"  # type: ignore[index]
+
+
+def test_create_session_timeout_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stdout="ready\n", code=0)
+
+    def popen(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ColabCLI().create_session("cml-colab-t4-abc123", "T4", high_mem=True)
+    assert proc.communicate_timeouts == [None]
+
+
+def test_high_mem_flag_is_appended(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def popen(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        seen["cmd"] = cmd
+        return FakeProc(code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ColabCLI().create_session("cml-colab-t4-abc123", "T4", high_mem=True)
+    assert seen["cmd"][-1] == "--high-mem"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "HTTP 412",
+        "429 Too Many Requests",
+        "QUOTA_DENIED",
+        "DENYLISTED",
+        "UNAVAILABLE",
+        "ReadTimeout",
+    ],
+)
+def test_capacity_markers_are_allocation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+) -> None:
+    proc = FakeProc(stderr=stderr, code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabAllocationError):
+        ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+
+
+def test_allocation_errors_are_typed(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stderr="HTTP 503 TooManyAssignmentsError", code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabAllocationError, match="REDACTED|503"):
+        ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+
+
+def test_stop_uses_explicit_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stdout="[colab] Session terminated.\n", code=0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    ColabCLI().stop_session("cml-colab-l4-abc123")
+    assert proc.communicate_timeouts == [DEFAULT_STOP_TIMEOUT]
+
+
+def test_exec_kills_process_group_on_os_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    proc = FakeProc(timeout_once=True)
+    killed: dict[str, int] = {}
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(
+        "clearml_colab_autoscaler.colab_cli.os.killpg",
+        lambda pid, sig: killed.update(pid=pid, sig=sig),
+    )
+    script = tmp_path / "hb.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    with pytest.raises(ColabTimeoutError):
+        ColabCLI().exec_file("cml-colab-l4-abc", str(script), exec_timeout=140, os_timeout=175)
+    assert killed["pid"] == 4321
+    assert proc.communicate_timeouts[0] == 175
+
+
+def test_exec_rejects_inverted_timeouts(tmp_path: Path) -> None:
+    script = tmp_path / "hb.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="os_timeout"):
+        ColabCLI().exec_file("sess", str(script), exec_timeout=140, os_timeout=140)

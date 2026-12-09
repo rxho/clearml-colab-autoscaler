@@ -1,0 +1,81 @@
+# clearml-colab-autoscaler example configuration.
+# Copy to a path outside git (for example ./config/colab-autoscaler.yaml) and
+# fill in credentials there. This file intentionally contains no secrets.
+#
+# The scaler process (often on a self-hosted server) talks to the LAN ClearML API. Colab VMs
+# are on the public internet and MUST receive the worker_* URLs instead.
+
+clearml:
+  api_server: http://apiserver:8008
+  web_server: http://webserver:8080
+  files_server: http://fileserver:8081
+  worker_api_server: https://clearml-api.example.com
+  worker_web_server: https://clearml.example.com
+  worker_files_server: https://clearml-files.example.com
+  access_key: ""
+  secret_key: ""
+  auth_token: ""
+  git_user: ""
+  git_pass: ""
+  # Appended verbatim to the VM's /root/clearml.conf. Do not put secrets here
+  # if this file is shared; prefer the fields above.
+  extra_clearml_conf: ""
+  workers_prefix: cml-colab
+  docker_image: ""
+  tags: ""
+
+colab:
+  # Binary invoked as `colab --auth=adc ...`. Never wrap `colab new` in a short timeout.
+  bin: colab
+  auth_mode: adc
+  # Ironclad guard: spin_down refuses any session that does not start with this prefix.
+  # Sibling sessions such as manual-* are never stopped.
+  session_prefix: cml-colab-
+  resource_name: gpu
+  tier_fallback:
+    - L4
+    - G4
+    - T4
+  # Tiers that should be requested with --high-mem. Empty by default.
+  high_mem_tiers: []
+  # Counts EVERY active Hardware: L4 session on the account, including unmanaged ones.
+  max_account_l4: 2
+  extra_vm_bash_script: ""
+
+scaler:
+  queues:
+    - colab-p0
+    - colab-p1
+    - colab-p2
+  # Managed Colab sessions plus booting sessions. External free workers do not count.
+  max_workers: 2
+  high_priority_queues:
+    - colab-p0
+  preemptible_queues:
+    - colab-p2
+  preemptible_tag: preemptible
+  # Off unless a task is explicitly tagged. Untagged tasks are never preempted.
+  enable_preemption: false
+  preemption_wait_seconds: 120
+  free_worker_grace_seconds: 60
+  min_queue_wait_seconds: 15
+  worker_online_timeout_seconds: 120
+  boot_grace_seconds: 300
+  spin_up_cooldown_seconds: 30
+  idle_timeout_minutes: 15
+  # Colab Pro+ runtimes die near 24h. Drain at 16h and stop only once idle.
+  max_worker_age_hours: 16
+  poll_interval_seconds: 15
+  state_dir: /var/lib/clearml-colab-autoscaler
+
+keepalive:
+  # Invariant: os_timeout > exec_timeout > rotate_seconds + tick_seconds.
+  tick_seconds: 20
+  rotate_seconds: 90
+  exec_timeout_seconds: 140
+  os_timeout_seconds: 175
+  max_consecutive_misses: 2
+
+bootstrap:
+  exec_timeout_seconds: 300
+  os_timeout_seconds: 360

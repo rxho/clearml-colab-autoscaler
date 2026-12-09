@@ -1,0 +1,693 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from clearml_colab_autoscaler.cli import install_signal_handlers, main, restore_signal_handlers
+from clearml_colab_autoscaler.colab_cli import ColabSession, ColabTransientError
+from clearml_colab_autoscaler.config import ScalerConfig, load_config
+from clearml_colab_autoscaler.driver import ColabDriver
+from clearml_colab_autoscaler.scaler import PREEMPT_REASON, ColabPoolScaler
+
+ROOT = Path(__file__).resolve().parents[1]
+SESSION = "cml-colab-l4-abc123"
+WORKER_ID = f"cml-colab:gpu:L4:{SESSION}"
+
+
+class NS:
+    def __init__(self, **kwargs: object) -> None:
+        self.__dict__.update(kwargs)
+
+
+class Clock:
+    def __init__(self, now: float = 1_700_000_000.0) -> None:
+        self.t = now
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance(self, seconds: float) -> None:
+        self.t += seconds
+
+
+def _aware(clock: Clock, age: float) -> datetime:
+    return datetime.fromtimestamp(clock.t - age, tz=timezone.utc)
+
+
+def _session(name: str = SESSION, hardware: str = "L4") -> ColabSession:
+    return ColabSession(name, "ep", hardware, "standard", "GPU")
+
+
+def _worker(
+    clock: Clock,
+    *,
+    worker_id: str = WORKER_ID,
+    task: object = None,
+    queue: object = None,
+    queues: list[object] | None = None,
+    report_age: float = 5,
+) -> NS:
+    return NS(
+        id=worker_id,
+        task=task,
+        queue=queue,
+        queues=queues or [],
+        last_report_time=_aware(clock, report_age),
+    )
+
+
+def _queue(name: str, entries: list[object] | None = None, queue_id: str = "") -> NS:
+    return NS(id=queue_id or name, name=name, entries=entries or [])
+
+
+def _entry(clock: Clock, task_id: str, waited: float) -> NS:
+    return NS(task=task_id, added=_aware(clock, waited))
+
+
+def make_scaler(
+    tmp_path: Path,
+    clock: Clock,
+    *,
+    sessions: list[ColabSession] | None = None,
+    workers: list[NS] | None = None,
+    queues: list[NS] | None = None,
+    **config_overrides: object,
+) -> tuple[ColabPoolScaler, MagicMock, MagicMock]:
+    cli = MagicMock()
+    cli.list_sessions.return_value = list(sessions or [])
+    cli.create_session.return_value = NS(returncode=0)
+    cli.exec_file.return_value = NS(returncode=0)
+    keepalive = MagicMock()
+    keepalive.is_running.return_value = True
+    driver = ColabDriver(
+        git_user="",
+        git_pass="",
+        extra_clearml_conf="",
+        api_server="http://apiserver:8008",
+        web_server="http://webserver:8080",
+        files_server="http://fileserver:8081",
+        access_key="access-key",
+        secret_key="super-secret-value",
+        auth_token="",
+        extra_vm_bash_script="",
+        docker_image="",
+        worker_api_server="https://clearml-api.example",
+        worker_web_server="https://clearml.example",
+        worker_files_server="https://clearml-files.example",
+        cli=cli,
+        keepalive_manager=keepalive,
+    )
+    api = MagicMock()
+    api.workers.get_all.return_value = list(workers or [])
+    api.queues.get_all.return_value = list(queues or [])
+    api.tasks.get_by_id.return_value = NS(tags=["preemptible"])
+    values: dict[str, object] = {
+        "state_dir": str(tmp_path),
+        "queues": ["colab-p0", "colab-p1", "colab-p2"],
+    }
+    values.update(config_overrides)
+    config = ScalerConfig(**values)  # type: ignore[arg-type]
+    scaler = ColabPoolScaler(config, driver, api, keepalive, clock=clock)
+    return scaler, cli, api
+
+
+def _kinds(scaler: ColabPoolScaler) -> list[str]:
+    return [action.kind for action in scaler.last_actions]
+
+
+def test_example_config_loads_without_secrets() -> None:
+    config = load_config(ROOT / "config.example.yaml", environ={})
+    assert config.session_prefix == "cml-colab-"
+    assert config.queues == ["colab-p0", "colab-p1", "colab-p2"]
+    assert config.secret_key == ""
+    assert config.max_account_l4 == 2
+
+
+def test_env_overrides_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("scaler:\n  max_workers: 2\n", encoding="utf-8")
+    config = load_config(
+        path,
+        environ={
+            "COLAB_SCALER_MAX_WORKERS": "4",
+            "CLEARML_API_SECRET_KEY": "env-secret-value",
+            "COLAB_SCALER_QUEUES": "colab-p0,colab-p1",
+        },
+    )
+    assert config.max_workers == 4
+    assert config.secret_key == "env-secret-value"
+    assert config.queues == ["colab-p0", "colab-p1"]
+
+
+def test_free_worker_grace_suppresses_spin_up(tmp_path: Path) -> None:
+    clock = Clock()
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        queues=[NS(name="colab-p0", id="q0")],
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)], "q0")]
+    scaler, cli, _api = make_scaler(tmp_path, clock, workers=[external], queues=queues)
+    scaler.tick()
+    cli.create_session.assert_not_called()
+    assert "WAIT_FREE_WORKER" in _kinds(scaler)
+
+
+def test_free_worker_grace_elapsed_spins_up(tmp_path: Path) -> None:
+    clock = Clock()
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        queues=[NS(name="colab-p0")],
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 60)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, workers=[external], queues=queues)
+    scaler.tick()
+    cli.create_session.assert_called_once()
+    assert "SPIN_UP" in _kinds(scaler)
+
+
+def test_busy_external_worker_spins_up_after_min_wait(tmp_path: Path) -> None:
+    clock = Clock()
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        task=NS(id="other-task"),
+        queues=[NS(name="colab-p0")],
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 20)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, workers=[external], queues=queues)
+    scaler.tick()
+    cli.create_session.assert_called_once()
+
+
+def test_min_queue_wait_prevents_thrash(tmp_path: Path) -> None:
+    clock = Clock()
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 5)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues)
+    scaler.tick()
+    cli.create_session.assert_not_called()
+    assert "WAIT_MIN_QUEUE" in _kinds(scaler)
+
+
+def test_idle_and_booting_workers_are_not_double_provisioned(tmp_path: Path) -> None:
+    clock = Clock()
+    idle = _worker(clock)
+    queues = [_queue("colab-p2", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[idle],
+        queues=queues,
+    )
+    scaler.tick()
+    cli.create_session.assert_not_called()
+
+    clock2 = Clock()
+    booting = "cml-colab-g4-boot01"
+    queues = [_queue("colab-p0", [_entry(clock2, "task-2", 30)])]
+    scaler, cli, _api = make_scaler(
+        tmp_path / "boot",
+        clock2,
+        sessions=[_session(booting, "G4")],
+        queues=queues,
+    )
+    scaler.state.sessions[booting] = {
+        "created_at": clock2.t - 10,
+        "first_seen_at": clock2.t - 10,
+        "idle_since": None,
+        "draining": False,
+        "tier": "G4",
+        "worker_id": "",
+    }
+    scaler.state.booting[booting] = {"started_at": clock2.t - 10}
+    scaler.tick()
+    cli.create_session.assert_not_called()
+
+
+def test_external_and_unmanaged_sessions_do_not_consume_slots(tmp_path: Path) -> None:
+    clock = Clock()
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        task=NS(id="busy"),
+        queues=[NS(name="colab-p0")],
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session("manual-l4")],
+        workers=[external],
+        queues=queues,
+        max_workers=1,
+    )
+    scaler.tick()
+    cli.create_session.assert_called_once()
+
+
+def test_priority_queues_are_passed_in_order(tmp_path: Path) -> None:
+    clock = Clock()
+    scripts: list[str] = []
+
+    def exec_file(session: str, path: str, **kwargs: object) -> NS:
+        scripts.append(Path(path).read_text(encoding="utf-8"))
+        return NS(returncode=0)
+
+    queues = [
+        _queue("colab-p2"),
+        _queue("colab-p0", [_entry(clock, "task-1", 30)]),
+        _queue("colab-p1"),
+    ]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues)
+    cli.exec_file.side_effect = exec_file
+    scaler.tick()
+    assert scripts
+    assert "--queue colab-p0 colab-p1 colab-p2" in scripts[0]
+    command = "clearml-agent --config-file /root/clearml.conf daemon"
+    assert command in scripts[0]
+    assert scripts[0].index("--config-file /root/clearml.conf") < scripts[0].index(" daemon ")
+
+
+def test_idle_scale_down_after_timeout(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock)
+    stopped = {"flag": False}
+
+    def list_sessions() -> list[ColabSession]:
+        return [] if stopped["flag"] else [_session()]
+
+    def stop_session(name: str, *args: object, **kwargs: object) -> NS:
+        stopped["flag"] = True
+        assert name == SESSION
+        return NS(returncode=0)
+
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=[_queue("colab-p0"), _queue("colab-p1"), _queue("colab-p2")],
+    )
+    cli.list_sessions.side_effect = list_sessions
+    cli.stop_session.side_effect = stop_session
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    clock.advance(15 * 60 + 1)
+    worker.last_report_time = _aware(clock, 5)
+    scaler.tick()
+    cli.stop_session.assert_called()
+    assert stopped["flag"] is True
+
+
+def test_drain_does_not_kill_running_task_and_stops_when_idle(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock, task=NS(id="running-task"), queue=NS(name="colab-p2", id="q2"))
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=[_queue("colab-p0"), _queue("colab-p1"), _queue("colab-p2")],
+    )
+    scaler.state.sessions[SESSION] = {
+        "created_at": clock.t - (16 * 3600 + 10),
+        "first_seen_at": clock.t - (16 * 3600 + 10),
+        "idle_since": None,
+        "draining": False,
+        "tier": "L4",
+        "worker_id": WORKER_ID,
+    }
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    api.tasks.stop.assert_not_called()
+    assert scaler.state.sessions[SESSION]["draining"] is True
+
+    worker.task = None
+    scaler.tick()
+    cli.stop_session.assert_called()
+    assert cli.stop_session.call_args.args[0] == SESSION
+
+
+def test_preemption_requires_tag_and_preserves_artifacts(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(
+        clock,
+        task=NS(id="low-task", name="train"),
+        queue=NS(name="colab-p2", id="q2"),
+        queues=[NS(name="colab-p2")],
+    )
+    queues = [
+        _queue("colab-p0", [_entry(clock, "hot-task", 130)], "q0"),
+        _queue("colab-p1"),
+        _queue("colab-p2"),
+    ]
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+    )
+    api.tasks.get_by_id.return_value = NS(id="low-task", tags=["preemptible"])
+    scaler.tick()
+    api.tasks.stop.assert_called_once_with(task="low-task", status_reason=PREEMPT_REASON)
+    api.tasks.reset.assert_called_once_with(
+        task="low-task",
+        clear_all=False,
+        delete_external_artifacts=False,
+        delete_output_models=False,
+    )
+    api.tasks.enqueue.assert_called_once_with(task="low-task", queue_name="colab-p2")
+    cli.create_session.assert_not_called()
+    cli.stop_session.assert_not_called()
+
+
+def test_task_without_preemptible_tag_is_not_preempted(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(
+        clock,
+        task=NS(id="low-task"),
+        queue=NS(name="colab-p2"),
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "hot-task", 130)])]
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+    )
+    api.tasks.get_by_id.return_value = NS(tags=["important"])
+    scaler.tick()
+    api.tasks.stop.assert_not_called()
+    api.tasks.reset.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+
+
+def test_preemption_waits_for_threshold_and_can_scale_instead(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock, task=NS(id="low-task"), queue=NS(name="colab-p2"))
+    queues = [_queue("colab-p0", [_entry(clock, "hot-task", 119)])]
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+    )
+    scaler.tick()
+    api.tasks.stop.assert_not_called()
+
+    scaler.config.max_workers = 2
+    queues[0].entries = [_entry(clock, "hot-task", 130)]
+    scaler.tick()
+    cli.create_session.assert_called_once()
+    api.tasks.stop.assert_not_called()
+
+
+def test_orphan_recovery_and_disappeared_session(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    scaler.state.sessions[SESSION] = {
+        "created_at": clock.t - 400,
+        "first_seen_at": clock.t - 400,
+        "idle_since": None,
+        "draining": False,
+        "tier": "L4",
+        "worker_id": WORKER_ID,
+    }
+    scaler.tick()
+    cli.stop_session.assert_called_with(SESSION)
+
+    cli.stop_session.reset_mock()
+    scaler.state.sessions["cml-colab-t4-gone01"] = {
+        "created_at": clock.t,
+        "first_seen_at": clock.t,
+        "idle_since": None,
+        "draining": False,
+    }
+    cli.list_sessions.return_value = []
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    assert "cml-colab-t4-gone01" not in scaler.state.sessions
+    scaler.keepalive.stop.assert_any_call("cml-colab-t4-gone01")
+
+
+def test_transient_listing_does_not_look_like_zero_sessions(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    scaler.state.sessions[SESSION] = {
+        "created_at": clock.t - 1000,
+        "first_seen_at": clock.t - 1000,
+        "idle_since": clock.t - 1000,
+        "draining": True,
+    }
+    cli.list_sessions.side_effect = ColabTransientError("SSLEOFError")
+    actions = scaler.tick()
+    assert actions == []
+    cli.stop_session.assert_not_called()
+    cli.create_session.assert_not_called()
+
+
+def test_shutdown_does_not_stop_sessions(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    scaler.shutdown()
+    cli.stop_session.assert_not_called()
+    cli.create_session.assert_not_called()
+    scaler.keepalive.stop_all.assert_called_once()
+
+
+def test_dry_run_once_has_no_side_effects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    example = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    config_path.write_text(example, encoding="utf-8")
+    clock = Clock()
+    api = MagicMock()
+    api.workers.get_all.return_value = []
+    api.queues.get_all.return_value = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    fake_cli = MagicMock()
+    fake_cli.list_sessions.return_value = []
+    monkeypatch.setattr("clearml_colab_autoscaler.cli.make_api_client", lambda config: api)
+    monkeypatch.setattr(
+        "clearml_colab_autoscaler.driver.ColabCLI",
+        lambda *args, **kwargs: fake_cli,
+    )
+    monkeypatch.setattr("clearml_colab_autoscaler.scaler.time.time", clock)
+    caplog.set_level(logging.INFO, logger="clearml_colab_autoscaler")
+    code = main(["--config", str(config_path), "--dry-run", "--once"])
+    assert code == 0
+    fake_cli.create_session.assert_not_called()
+    fake_cli.stop_session.assert_not_called()
+    api.tasks.stop.assert_not_called()
+    api.tasks.reset.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+    assert "WOULD_SPIN_UP" in caplog.text
+    assert "tick summary" in caplog.text
+
+
+def _seed_session(scaler: ColabPoolScaler, clock: Clock, **overrides: object) -> None:
+    record: dict[str, object] = {
+        "created_at": clock.t - 3 * 3600,
+        "first_seen_at": clock.t - 3 * 3600,
+        "idle_since": None,
+        "draining": False,
+        "ever_online": True,
+        "offline_since": None,
+        "tier": "L4",
+        "worker_id": WORKER_ID,
+    }
+    record.update(overrides)
+    scaler.state.sessions[SESSION] = record
+
+
+def test_transient_offline_does_not_kill_a_long_running_worker(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    _seed_session(scaler, clock)
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    assert scaler.state.sessions[SESSION]["offline_since"] == clock.t
+    clock.advance(121)
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    assert scaler.state.sessions[SESSION]["created_at"] == clock.t - 3 * 3600 - 121
+
+
+def test_sustained_offline_stops_after_boot_grace(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    _seed_session(scaler, clock, offline_since=clock.t - 301)
+    scaler.tick()
+    cli.stop_session.assert_called()
+    assert cli.stop_session.call_args.args[0] == SESSION
+
+
+def test_reconnect_resets_offline_since(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[_worker(clock)],
+    )
+    _seed_session(scaler, clock, offline_since=clock.t - 50)
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    assert scaler.state.sessions[SESSION]["ever_online"] is True
+    assert scaler.state.sessions[SESSION]["offline_since"] is None
+
+
+def test_unverified_stop_keeps_session_state(tmp_path: Path) -> None:
+    clock = Clock()
+    created = clock.t - 400
+    idle_since = clock.t - 1000
+    scaler, cli, _api = make_scaler(tmp_path, clock, sessions=[_session()])
+    _seed_session(
+        scaler,
+        clock,
+        created_at=created,
+        first_seen_at=created,
+        idle_since=idle_since,
+        draining=True,
+        ever_online=False,
+        offline_since=None,
+    )
+    cli.list_sessions.return_value = [_session()]
+    scaler.tick()
+    assert "SPIN_DOWN_UNVERIFIED" in _kinds(scaler)
+    kept = scaler.state.sessions[SESSION]
+    assert kept["created_at"] == created
+    assert kept["draining"] is True
+    assert kept["idle_since"] == idle_since
+    cli.stop_session.assert_called()
+
+
+def test_other_high_priority_idle_worker_does_not_block_preemption(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock, task=NS(id="low-task"), queue=NS(name="colab-p2", id="q2"))
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        queues=[NS(name="colab-p1", id="q1")],
+    )
+    queues = [
+        _queue("colab-p0", [_entry(clock, "hot-task", 130)], "q0"),
+        _queue("colab-p1", [], "q1"),
+        _queue("colab-p2", [], "q2"),
+    ]
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker, external],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+        high_priority_queues=["colab-p0", "colab-p1"],
+    )
+    scaler.tick()
+    api.tasks.stop.assert_called_once_with(task="low-task", status_reason=PREEMPT_REASON)
+    cli.create_session.assert_not_called()
+    cli.stop_session.assert_not_called()
+
+
+def test_preemption_maps_queue_id_to_name(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock, task=NS(id="low-task"), queue=NS(id="q2"))
+    queues = [
+        _queue("colab-p0", [_entry(clock, "hot-task", 130)], "q0"),
+        _queue("colab-p2", [], "q2"),
+    ]
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+    )
+    scaler.tick()
+    api.tasks.enqueue.assert_called_once_with(task="low-task", queue_name="colab-p2")
+
+
+def test_sigterm_does_not_request_session_stop() -> None:
+    import os
+    import signal
+    import threading
+
+    stop = threading.Event()
+    previous = install_signal_handlers(stop)
+    try:
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert stop.is_set()
+    finally:
+        restore_signal_handlers(previous)
+
+
+def test_compose_snippet_pulls_prebuilt_image() -> None:
+    text = (ROOT / "deploy" / "compose.colab-scaler.yaml").read_text(encoding="utf-8")
+    assert "image: ghcr.io/rxho/clearml-colab-autoscaler:latest" in text
+    assert "./config/colab-autoscaler.yaml:/config/config.yaml:ro" in text
+    assert "./config/gcloud:/root/.config/gcloud:ro" in text
+    assert "./data/colab-cli:/root/.config/colab-cli" in text
+    assert "./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler" in text
+    assert "restart: unless-stopped" in text
+    assert "stop_grace_period: 30s" in text
+    assert "networks:" in text
+    assert "- backend" in text
+    assert "depends_on: [apiserver]" in text
+    assert "backend" in text
+    assert "./colab-autoscaler:/app:ro" not in text
+    assert "./data/uv-cache:/root/.cache/uv" not in text
+    assert "working_dir:" not in text
+    assert "UV_" not in text
+    assert "bash" not in text
+    assert "build:" not in text
+
+
+def test_dockerfile_and_ci_workflow_are_publishable() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    workflow = (ROOT / ".github" / "workflows" / "ci-docker.yml").read_text(encoding="utf-8")
+    ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert "ghcr.io/astral-sh/uv:python3.12-bookworm-slim" in dockerfile
+    assert "uv tool install google-colab-cli" in dockerfile
+    assert "uv sync --no-dev --no-editable" in dockerfile
+    assert "COPY uv.lock" not in dockerfile
+    assert 'ENTRYPOINT ["clearml-colab-autoscaler"]' in dockerfile
+    assert 'CMD ["--config", "/config/config.yaml"]' in dockerfile
+    assert "org.opencontainers.image.source" in dockerfile
+    assert "https://github.com/rxho/clearml-colab-autoscaler" in dockerfile
+    assert "branches: [main]" in workflow
+    assert 'tags: ["v*"]' in workflow
+    assert "pull_request:" in workflow
+    assert "workflow_dispatch:" in workflow
+    assert "astral-sh/setup-uv@v5" in workflow
+    assert "CUDA_VISIBLE_DEVICES='' uv sync" in workflow
+    assert "uv run ruff check src tests" in workflow
+    assert "CUDA_VISIBLE_DEVICES='' uv run pytest -v" in workflow
+    assert "github.event_name != 'pull_request'" in workflow
+    assert "packages: write" in workflow
+    assert "platforms: linux/amd64,linux/arm64" in workflow
+    assert "ghcr.io/${{ github.repository }}" in workflow
+    assert "type=sha,prefix=sha-,format=short" in workflow
+    assert "docker/build-push-action@v6" in workflow
+    for excluded in (".git", ".venv", "tests", "uv.lock", "config.yaml"):
+        assert excluded in ignore

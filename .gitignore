@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+
+# uv
+.uv/
+uv.lock
+
+# Local config, credentials, and scaler state — never commit these
+.env
+*.local.yaml
+config.yaml
+config/gcloud/
+application_default_credentials.json
+state.json
+*.json.tmp
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,29 @@
+# Sidecar for an existing ClearML compose.yaml.
+# Pulls the prebuilt GHCR image, so the Docker host does not need the source tree,
+# a uv cache, or a startup install. Paste this service into that stack and
+# reuse its `backend` network. Add `depends_on: [apiserver]` if this service
+# should wait for the ClearML API before starting.
+# Pull the public image ghcr.io/rxho/clearml-colab-autoscaler:latest directly.
+
+services:
+  colab-autoscaler:
+    image: ghcr.io/rxho/clearml-colab-autoscaler:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /root/.config/gcloud/application_default_credentials.json
+      COLAB_SCALER_STATE_DIR: /var/lib/clearml-colab-autoscaler
+    volumes:
+      - ./config/colab-autoscaler.yaml:/config/config.yaml:ro
+      - ./config/gcloud:/root/.config/gcloud:ro
+      - ./data/colab-cli:/root/.config/colab-cli
+      - ./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler
+    networks:
+      - backend
+    # depends_on:
+    #   - apiserver
+
+networks:
+  backend:
+    external: true
+    name: backend

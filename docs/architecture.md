@@ -1,0 +1,194 @@
+# Architecture
+
+## 1. Goal & Scope
+
+Build a clean, open-source-ready, production-grade **ClearML `CloudDriver` plugin + Colab GPU Pool Autoscaler** powered by `google-colab-cli` (`colab --auth=adc`), designed to run as a Docker Compose service alongside a self-hosted ClearML server, or locally via `uv`.
+
+This repository is a standalone open-source-ready project (English codebase, Conventional Commits, MIT license, zero private credentials or project-specific logic).
+
+## 2. Core Design Requirements
+
+### 2.1 Official ClearML `CloudDriver` Compatibility (`src/clearml_colab_autoscaler/driver.py`)
+Implement `ColabDriver(CloudDriver)` subclassing `clearml.automation.cloud_driver.CloudDriver` (verified against `clearml>=2.4.0`), decorated with `@attr.s` (matching upstream `CloudDriver` attrs style) and implementing all 5 `@abstractmethod`s plus `from_config`:
+
+1. `kind(self) -> str`: returns `"Colab"`.
+2. `instance_type_key(self) -> str`: returns `"gpu_tier"`.
+3. `instance_id_command(self) -> str`: returns `'echo "${COLAB_SESSION_NAME:-unknown}"'`.
+4. `spin_up_worker(self, resource: dict, worker_prefix: str, queue_name: str, task_id: str) -> str | None`:
+   - Supports **tier fallback** (`tier_fallback`, default `["L4", "G4", "T4"]`, optionally overridden by `resource.get("tier_fallback")` or single `resource.get("gpu_tier")`).
+   - **Account-wide L4 cap protection**: Before attempting `L4`, lists ALL active Colab sessions via `colab --auth=adc sessions` (including non-managed sessions like `manual-*`) and counts active `Hardware: L4` sessions. If `active_l4 >= max_account_l4` (default `2`), skips `L4` and continues to the next tier (`G4`, `T4`).
+   - Generates a unique, colon-free Colab session name: `{session_prefix}-{tier_lower}-{short_hex}` (e.g. `cml-colab-l4-a1b2c3`), matching ClearML's `WorkerId` regex:
+     `^(?P<prefix>[^:]+):(?P<name>[^:]+):(?P<instance_type>[^:]+)(:(?P<cloud_id>[^:/]+))?$`
+     so the full ClearML worker ID is:
+     `{workers_prefix}:{resource_name}:{tier}:{session_name}` (e.g. `cml-colab:gpu:L4:cml-colab-l4-a1b2c3`).
+   - **NEVER wraps `colab new` in a short timeout** (to prevent invisible mid-flight billing orphans from `POST /tun/m/assign`). Always passes `COLAB_CLI_ASSIGN_RETRIES=0` in subprocess env so `503` / `TooManyAssignmentsError` returns fast and cleanly.
+   - Supports optional `--high-mem` for `T4` when configured (`high_mem_tiers`, default `[]` or configurable).
+   - Once a session is assigned, bootstraps `clearml-agent` inside the Colab VM via `colab --auth=adc exec -s <session> --timeout 300 -f <bootstrap_script>`:
+     - Writes `/root/clearml.conf` with **worker-facing** ClearML server URLs (`worker_api_server`, `worker_web_server`, `worker_files_server`, falling back to `api_server`/`web_server`/`files_server` — CRITICAL because the scaler on the self-hosted server talks to LAN `http://apiserver:8008` while Colab VMs on the internet MUST talk to public `https://clearml-api...`!), `access_key`, `secret_key`, optional `git_user`/`git_pass`, `agent.package_manager.system_site_packages: true` (so Colab's preinstalled CUDA PyTorch is reused instead of reinstalling 3 GB `torch`!), and any `extra_clearml_conf`.
+     - Ensures `clearml-agent` is installed (`python3 -m pip install -q --disable-pip-version-check clearml-agent` only if not already importable).
+     - Runs optional `extra_vm_bash_script` if configured.
+     - Launches `clearml-agent daemon --config-file /root/clearml.conf --queue <q1> <q2> ... --foreground` detached with `nohup` (redirected to `/content/clearml_agent.log`), saving PID to `/content/clearml_agent.pid` and metadata (`session_name`, `worker_id`, `tier`, `created_at_utc`) to `/content/colab_scaler_meta.json`, with env `CLEARML_WORKER_ID=<worker_id>`.
+     - If `task_id` is explicitly provided (compatibility with single-task `AutoScaler` calls), optionally runs `clearml-agent execute --id <task_id>` or lets daemon pick it up; in pool mode (`task_id=""`), daemon watches all priority queues in order (`--queue colab-p0 colab-p1 colab-p2`).
+     - If bootstrap fails after VM allocation, IMMEDIATELY calls `spin_down_worker(session_name)` in a `try/except` cleanup block so no orphaned VM is ever left burning CU!
+   - Starts a rotating kernel keepalive thread for `session_name` via `KeepaliveManager`.
+   - Returns `session_name` (or `None` if all tiers failed allocation) and exposes structured metadata so both standard `CloudDriver` callers and `ColabPoolScaler` work seamlessly.
+5. `spin_down_worker(self, instance_id: str) -> None`:
+   - **IRONCLAD PREFIX GUARD**: Refuses (raises `ValueError`) if `instance_id` does NOT start with `self.session_prefix` (default `"cml-colab-"`). Non-managed sibling sessions (e.g., `manual-l4`, `notebook-t4`) are 100% untouchable!
+   - Stops any active `KeepaliveManager` thread for `instance_id`.
+   - Executes `colab --auth=adc stop -s <instance_id>`.
+   - Verifies via `colab --auth=adc sessions` that `[<instance_id>]` is no longer present; if still listed, retries `stop` once and verifies again, logging a clear error if verification still fails.
+6. **Secret & Token Redaction (`src/clearml_colab_autoscaler/redact.py`)**:
+   - Every subprocess stdout/stderr, exception message, and log line MUST pass through a centralized redactor that masks:
+     - `proxy-token=[^\s&'"]+` -> `proxy-token=REDACTED`
+     - `colab-runtime-proxy-token[^\s&'"]*` -> `colab-runtime-proxy-token=REDACTED`
+     - `secret_key` / `CLEARML_API_SECRET_KEY` / `git_pass` values if registered/present.
+
+### 2.2 Colab CLI Wrapper & Session Parser (`src/clearml_colab_autoscaler/colab_cli.py`)
+Clean, mockable wrapper around the `colab` binary (`colab_bin`, default `"colab"`, always passing `--auth=adc` or configurable `auth_mode`):
+- Parses `colab --auth=adc sessions` lines matching:
+  `[<session_name>] <endpoint_id> | Hardware: <hw> | Shape: <shape> | Variant: <variant>`
+  while cleanly ignoring update banners (`[colab] A new version...`) and blank lines.
+- **Transient error safety**: If `colab sessions` exits non-zero (e.g. `SSLEOFError`, network timeout), raises `ColabTransientError` — NEVER interprets a transient CLI error as "0 active sessions" or "session disappeared".
+- **Orphan-safe command execution**: `create_session()` NEVER applies a short kill timeout to `colab new`; `stop_session()`, `list_sessions()`, and `exec_file()` have explicit, safe timeouts (`exec_file` enforces `os_timeout > exec_timeout > rotate_sec + tick_sec`, e.g. `rotate=90s`, `tick=20s`, `exec_timeout=140s`, `os_timeout=175s`, killing the subprocess process group on hard timeout).
+
+### 2.3 Rotating Jupyter Kernel Keepalive (`src/clearml_colab_autoscaler/keepalive.py`)
+Colab's idle reaper monitors Jupyter kernel activity, NOT detached `nohup` subprocesses (20–30 min idle disconnect).
+- `KeepaliveManager` manages one daemon thread per active managed session (`session_name`).
+- Each iteration runs a tiny Python script on the remote kernel via `colab --auth=adc exec -s <sess> --timeout 140 -f <hb_file>`:
+  - Ticks every `20s` for `90s` (`flush=True`), returning lightweight agent liveness (`PID alive` / `PID dead`).
+  - Wrapped in `os_timeout=175s` (enforcing invariant `os_timeout > exec_timeout > rotate_sec + tick_sec` in config validation!) so half-open WebSockets never stall past Colab's 20-min reaper.
+- Tracks consecutive genuine misses ONLY when `list_sessions()` succeeds (`exit 0`) and omits `[<sess>]`; transient errors (`ColabTransientError`) are retried with backoff without stopping the keepalive loop.
+- On scaler startup / restart, reconciles all existing managed sessions matching `session_prefix` from `colab sessions` and automatically attaches keepalive threads to them!
+
+### 2.4 Multi-Priority Pool Autoscaler (`src/clearml_colab_autoscaler/scaler.py`)
+`ColabPoolScaler` orchestrates ClearML `APIClient` + `ColabDriver` + `KeepaliveManager` (reusing `clearml.automation.auto_scaler.WorkerId` for worker ID parsing):
+
+1. **Priority Queues (`queues`, default `["colab-p0", "colab-p1", "colab-p2"]`)**:
+   - Inspects ClearML queues in strict priority order via `api_client.queues.get_all()`.
+   - Inspects all workers via `api_client.workers.get_all()`.
+   - Classifies online workers (`now - last_report_time <= worker_online_timeout_seconds`, default `120s`):
+     - **Managed workers**: `WorkerId(w.id).prefix == config.workers_prefix` (with `session_name = wid.cloud_id`).
+     - **External (free) workers**: all other online workers (e.g. `external-gpu-1:gpu0`) watching any of the configured queues.
+2. **Free-Worker Grace Period (`free_worker_grace_seconds`, default `60s`, plus `min_queue_wait_seconds`, default `15s`)**:
+   - If a task is queued in queue `Q`:
+     - Check whether any **external online worker** watching `Q` is currently **idle** (`worker.task is None`).
+     - If an idle external worker exists for `Q` and the oldest queued entry in `Q` has waited `< free_worker_grace_seconds`, **DO NOT spin up a paid Colab VM** — wait for the free worker to claim it!
+     - Even without an idle external worker, wait at least `min_queue_wait_seconds` (configurable, default `15s`) to avoid thrashing on tasks claimed in the same second.
+     - Also subtract currently-booting Colab workers (`booting_sessions` within `boot_grace_seconds`, default `300s`) and currently-idle (non-draining) managed workers from required scale-up count so we NEVER over-provision!
+3. **Capacity Limits & Scale-Up**:
+   - Respects `max_workers` (default `2`, counting active managed Colab sessions + booting sessions, NOT counting external free workers or unmanaged Colab sessions).
+   - Respects `max_account_l4` (default `2`, counting ALL active `Hardware: L4` sessions on the Colab account, including unmanaged sessions!).
+   - Respects `spin_up_cooldown_seconds` (default `30s`) and exponential backoff on consecutive allocation failures (e.g. all tiers returning `503` / `TooManyAssignmentsError`).
+   - All spun-up Colab workers listen to ALL configured queues in priority order (`--queue colab-p0 colab-p1 colab-p2`), maximizing in-place runtime reuse without wasting boot time!
+4. **Idle Scale-Down (`idle_timeout_minutes`, default `15.0`)**:
+   - Tracks `idle_since` per managed session whenever the corresponding ClearML worker has `task is None`.
+   - Resets `idle_since` immediately when `worker.task is not None`.
+   - When `now - idle_since >= idle_timeout_minutes * 60` AND there are no waiting tasks in watched queues (or managed idle workers exceed pending tasks), calls `driver.spin_down_worker(session_name)`.
+5. **16h Graceful Drain (`max_worker_age_hours`, default `16.0`)**:
+   - Colab Pro+ runtimes have a ~24h wall-clock limit.
+   - Tracks session creation time (persisted in a small local JSON state file under `state_dir`, e.g. `/var/lib/clearml-colab-autoscaler/state.json`, with fallback to `first_seen_at` on recovery).
+   - Once a managed session reaches `age >= max_worker_age_hours`:
+     - Marks it **draining**.
+     - NEVER hard-kills a running task!
+     - Does NOT count draining workers as available idle capacity for new queued tasks.
+     - As soon as `worker.task is None`, IMMEDIATELY calls `driver.spin_down_worker(session_name)` (bypassing `idle_timeout_minutes`) so a fresh worker can replace it cleanly.
+6. **Optional Safe Preemption (`enable_preemption`, default `False`)**:
+   - Only activates when ALL conditions hold:
+     1. `enable_preemption` is `True`.
+     2. A task in `high_priority_queues` (default `["colab-p0"]`) has waited `>= preemption_wait_seconds` (default `120s`).
+     3. Managed pool is at `max_workers` and no managed/external worker is idle for that queue.
+     4. A managed worker is running a task whose queue is in `preemptible_queues` (default `["colab-p2"]`) AND whose task `tags` explicitly contain `preemptible_tag` (default `"preemptible"`).
+   - Preemption sequence:
+     1. `api_client.tasks.stop(task=task_id, status_reason="Preempted by higher-priority queue")`
+     2. `api_client.tasks.reset(task=task_id, clear_all=False, delete_external_artifacts=False, delete_output_models=False)`
+     3. `api_client.tasks.enqueue(task=task_id, queue_name=original_queue)`
+   - Tasks WITHOUT the explicit `preemptible` tag are NEVER preempted.
+7. **Orphan / Dead-Agent Recovery**:
+   - If a managed Colab session exists in `colab sessions` for `> boot_grace_seconds` (`300s`) and is NOT registered as an online ClearML worker, stops it cleanly via `driver.spin_down_worker(session_name)` so zombie VMs never burn CU silently!
+   - Conversely, if a managed session disappears from `colab sessions` (exit 0), cleans up its keepalive thread and local state.
+
+### 2.5 Configuration & CLI (`src/clearml_colab_autoscaler/config.py`, `cli.py`)
+- Clean `dataclasses` + `PyYAML` config loader supporting:
+  - YAML config file (`--config /path/to/config.yaml`)
+  - Environment variable overrides (`COLAB_SCALER_*` + standard `CLEARML_*` vars)
+- CLI entry point `clearml-colab-autoscaler`:
+  - `--config <path>`
+  - `--dry-run`: executes full decision logic (queries ClearML + `colab sessions`), logs exact actions it WOULD take (`WOULD_SPIN_UP`, `WOULD_SPIN_DOWN`, `WOULD_PREEMPT`, `WAIT_FREE_WORKER`), without creating/stopping any Colab VMs or preempting any tasks!
+  - `--once`: runs a single reconcile tick and exits cleanly (ideal for smoke testing & CI).
+  - `--poll-interval <seconds>` (default `15`).
+  - Clean `SIGINT`/`SIGTERM` handling: shuts down keepalive threads cleanly WITHOUT stopping active Colab sessions on container restart (so host upgrades or container restarts do NOT kill running training jobs!).
+
+## 3. Repository Layout
+
+```text
+clearml-colab-autoscaler/
+├── docs/
+│   └── architecture.md
+├── README.md
+├── LICENSE                       # MIT
+├── .gitignore
+├── .dockerignore
+├── Dockerfile                    # Prebuilt image: uv base + google-colab-cli + package
+├── pyproject.toml                # uv + hatchling, Python >=3.12, ruff, pytest
+├── config.example.yaml           # Complete documented config template (zero secrets)
+├── .github/
+│   └── workflows/
+│       └── ci-docker.yml         # Test, then publish linux/amd64+arm64 to GHCR
+├── deploy/
+│   └── compose.colab-scaler.yaml # Pull-only snippet for an existing ClearML stack
+├── src/
+│   └── clearml_colab_autoscaler/
+│       ├── __init__.py
+│       ├── config.py
+│       ├── redact.py
+│       ├── colab_cli.py
+│       ├── keepalive.py
+│       ├── driver.py             # Official ColabDriver(CloudDriver)
+│       ├── scaler.py             # ColabPoolScaler
+│       └── cli.py
+└── tests/
+    ├── test_redact.py
+    ├── test_colab_cli.py
+    ├── test_driver.py
+    ├── test_keepalive.py
+    └── test_scaler.py
+```
+
+## 4. Image and Compose Deployment
+
+The Docker host must not install Python, `uv`, or `google-colab-cli`, and must not build the image itself.
+
+`Dockerfile` starts from `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`, installs `google-colab-cli` with `uv tool install`, copies `pyproject.toml`, `README.md`, and `src`, then runs `uv sync --no-dev --no-editable`. The image entrypoint is `clearml-colab-autoscaler` with default arguments `--config /config/config.yaml`. OCI labels point at `https://github.com/rxho/clearml-colab-autoscaler`.
+
+`.github/workflows/ci-docker.yml` runs tests on every push and pull request. Pushes to `main` and `v*` tags also build and push `linux/amd64` and `linux/arm64` to `ghcr.io/rxho/clearml-colab-autoscaler`. `main` publishes `latest` and `sha-<short>`. A `v*` tag publishes the corresponding semver tags.
+
+`deploy/compose.colab-scaler.yaml` only pulls that image. Paste the service into an existing ClearML `compose.yaml` and reuse its `backend` network. Optional `depends_on: [apiserver]` can wait for the API. Mounts are limited to:
+
+- `./config/colab-autoscaler.yaml:/config/config.yaml:ro`
+- `./config/gcloud:/root/.config/gcloud:ro` (only `application_default_credentials.json`)
+- `./data/colab-cli:/root/.config/colab-cli` (Colab CLI session state)
+- `./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler` (scaler state)
+
+There is no source mount, no uv cache, and no startup install script. The scaler still talks to LAN `http://apiserver:8008` while Colab VMs receive the public `worker_*` HTTPS URLs. `restart: unless-stopped` and `stop_grace_period: 30s` keep signal handling intact. Pull `ghcr.io/rxho/clearml-colab-autoscaler:latest` directly; no registry login is required for the public image.
+
+## 5. Verification
+
+Contributors can check the project locally. Tests mock `colab` and the ClearML API, so they do not create or stop a live runtime.
+
+1. `uv sync` installs cleanly with zero errors on Python 3.12+.
+2. `CUDA_VISIBLE_DEVICES='' uv run pytest -v` passes the unit tests, explicitly covering:
+   - `isinstance(driver, CloudDriver)` and all 5 abstract methods + `from_config` + `WorkerId` regex compatibility.
+   - `L4 -> G4 -> T4` tier fallback on `503` / `TooManyAssignmentsError`.
+   - Account-wide L4 cap (`max_account_l4=2`) counting unmanaged sibling sessions (`manual-l4`) and skipping `L4` when capped.
+   - Ironclad prefix guard: `spin_down_worker("manual-l4")` raises `ValueError` and NEVER calls `colab stop`.
+   - Orphan cleanup on bootstrap failure (`colab new` succeeds, `exec` bootstrap fails -> immediate `colab stop` + verify).
+   - Free-worker grace period: task waiting `< 60s` with idle external worker (`external-gpu-1:gpu0`) does NOT spin up Colab; task waiting `>= 60s` (or when external worker is busy) DOES spin up Colab.
+   - Priority queues (`colab-p0`, `colab-p1`, `colab-p2`) passed in exact order to `clearml-agent daemon --queue`.
+   - Idle scale-down after `idle_timeout_minutes` + `colab sessions` verification (including retry once if still listed).
+   - 16h graceful drain: running task is NOT killed; worker stops immediately once idle.
+   - Safe preemption: `p2` task WITH `preemptible` tag is stopped/reset(`delete_external_artifacts=False`)/re-enqueued when `p0` waits > grace at `max_workers`; `p2` task WITHOUT `preemptible` tag is NEVER preempted.
+   - Keepalive deadlock-proof timeout invariant (`os_timeout > exec_timeout > rotate_sec + tick_sec`), startup recovery of existing `cml-colab-*` sessions, and transient `colab sessions` error resilience.
+   - Token & secret redaction (`proxy-token=...`, `secret_key`, `git_pass`).
+   - `--dry-run --once` CLI path executes cleanly without side effects.
+3. `uv run ruff check src tests` passes with 0 warnings or errors.
+4. Do not run `colab new` or `colab stop` against a live account while developing. Keep `CUDA_VISIBLE_DEVICES` empty when running the test suite so it does not claim a local GPU.

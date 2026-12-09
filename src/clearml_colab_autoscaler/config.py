@@ -1,0 +1,405 @@
+"""YAML + environment configuration for the Colab pool autoscaler."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .keepalive import validate_keepalive_timeouts
+from .redact import register_secrets
+
+
+class ConfigError(ValueError):
+    """Raised when a config file or override is invalid."""
+
+
+_FIELD_NAMES = {
+    "api_server",
+    "web_server",
+    "files_server",
+    "worker_api_server",
+    "worker_web_server",
+    "worker_files_server",
+    "access_key",
+    "secret_key",
+    "auth_token",
+    "git_user",
+    "git_pass",
+    "extra_clearml_conf",
+    "extra_vm_bash_script",
+    "docker_image",
+    "tags",
+    "colab_bin",
+    "auth_mode",
+    "session_prefix",
+    "workers_prefix",
+    "resource_name",
+    "tier_fallback",
+    "high_mem_tiers",
+    "max_account_l4",
+    "max_workers",
+    "queues",
+    "high_priority_queues",
+    "preemptible_queues",
+    "preemptible_tag",
+    "enable_preemption",
+    "preemption_wait_seconds",
+    "free_worker_grace_seconds",
+    "min_queue_wait_seconds",
+    "worker_online_timeout_seconds",
+    "boot_grace_seconds",
+    "spin_up_cooldown_seconds",
+    "idle_timeout_minutes",
+    "max_worker_age_hours",
+    "poll_interval_seconds",
+    "keepalive_tick_seconds",
+    "keepalive_rotate_seconds",
+    "keepalive_exec_timeout_seconds",
+    "keepalive_os_timeout_seconds",
+    "keepalive_max_consecutive_misses",
+    "bootstrap_exec_timeout_seconds",
+    "bootstrap_os_timeout_seconds",
+    "state_dir",
+}
+
+# Nested YAML key -> dataclass field. Unknown keys are rejected.
+_SECTIONS: dict[str, dict[str, str]] = {
+    "clearml": {
+        "api_server": "api_server",
+        "web_server": "web_server",
+        "files_server": "files_server",
+        "worker_api_server": "worker_api_server",
+        "worker_web_server": "worker_web_server",
+        "worker_files_server": "worker_files_server",
+        "access_key": "access_key",
+        "secret_key": "secret_key",
+        "auth_token": "auth_token",
+        "git_user": "git_user",
+        "git_pass": "git_pass",
+        "extra_clearml_conf": "extra_clearml_conf",
+        "workers_prefix": "workers_prefix",
+        "docker_image": "docker_image",
+        "tags": "tags",
+    },
+    "colab": {
+        "bin": "colab_bin",
+        "colab_bin": "colab_bin",
+        "auth_mode": "auth_mode",
+        "session_prefix": "session_prefix",
+        "resource_name": "resource_name",
+        "tier_fallback": "tier_fallback",
+        "high_mem_tiers": "high_mem_tiers",
+        "max_account_l4": "max_account_l4",
+        "extra_vm_bash_script": "extra_vm_bash_script",
+    },
+    "scaler": {
+        "queues": "queues",
+        "max_workers": "max_workers",
+        "high_priority_queues": "high_priority_queues",
+        "preemptible_queues": "preemptible_queues",
+        "preemptible_tag": "preemptible_tag",
+        "enable_preemption": "enable_preemption",
+        "preemption_wait_seconds": "preemption_wait_seconds",
+        "free_worker_grace_seconds": "free_worker_grace_seconds",
+        "min_queue_wait_seconds": "min_queue_wait_seconds",
+        "worker_online_timeout_seconds": "worker_online_timeout_seconds",
+        "boot_grace_seconds": "boot_grace_seconds",
+        "spin_up_cooldown_seconds": "spin_up_cooldown_seconds",
+        "idle_timeout_minutes": "idle_timeout_minutes",
+        "max_worker_age_hours": "max_worker_age_hours",
+        "poll_interval_seconds": "poll_interval_seconds",
+        "state_dir": "state_dir",
+    },
+    "keepalive": {
+        "tick_seconds": "keepalive_tick_seconds",
+        "rotate_seconds": "keepalive_rotate_seconds",
+        "exec_timeout_seconds": "keepalive_exec_timeout_seconds",
+        "os_timeout_seconds": "keepalive_os_timeout_seconds",
+        "max_consecutive_misses": "keepalive_max_consecutive_misses",
+    },
+    "bootstrap": {
+        "exec_timeout_seconds": "bootstrap_exec_timeout_seconds",
+        "os_timeout_seconds": "bootstrap_os_timeout_seconds",
+    },
+}
+
+# Standard ClearML variables, plus COLAB_SCALER_<FIELD> for every dataclass field.
+_CLEARML_ENV = {
+    "CLEARML_API_HOST": "api_server",
+    "CLEARML_WEB_HOST": "web_server",
+    "CLEARML_FILES_HOST": "files_server",
+    "CLEARML_API_ACCESS_KEY": "access_key",
+    "CLEARML_API_SECRET_KEY": "secret_key",
+    "CLEARML_AUTH_TOKEN": "auth_token",
+}
+
+
+def _default_tiers() -> list[str]:
+    return ["L4", "G4", "T4"]
+
+
+def _default_queues() -> list[str]:
+    return ["colab-p0", "colab-p1", "colab-p2"]
+
+
+def _default_high_priority() -> list[str]:
+    return ["colab-p0"]
+
+
+def _default_preemptible() -> list[str]:
+    return ["colab-p2"]
+
+
+@dataclass
+class ScalerConfig:
+    """Runtime configuration. Worker-facing URLs are what Colab VMs dial."""
+
+    api_server: str = "http://apiserver:8008"
+    web_server: str = "http://webserver:8080"
+    files_server: str = "http://fileserver:8081"
+    worker_api_server: str = ""
+    worker_web_server: str = ""
+    worker_files_server: str = ""
+    access_key: str = ""
+    secret_key: str = ""
+    auth_token: str = ""
+    git_user: str = ""
+    git_pass: str = ""
+    extra_clearml_conf: str = ""
+    extra_vm_bash_script: str = ""
+    docker_image: str = ""
+    tags: str = ""
+
+    colab_bin: str = "colab"
+    auth_mode: str = "adc"
+    session_prefix: str = "cml-colab-"
+    workers_prefix: str = "cml-colab"
+    resource_name: str = "gpu"
+    tier_fallback: list[str] = field(default_factory=_default_tiers)
+    high_mem_tiers: list[str] = field(default_factory=list)
+    max_account_l4: int = 2
+    max_workers: int = 2
+
+    queues: list[str] = field(default_factory=_default_queues)
+    high_priority_queues: list[str] = field(default_factory=_default_high_priority)
+    preemptible_queues: list[str] = field(default_factory=_default_preemptible)
+    preemptible_tag: str = "preemptible"
+    enable_preemption: bool = False
+    preemption_wait_seconds: float = 120.0
+
+    free_worker_grace_seconds: float = 60.0
+    min_queue_wait_seconds: float = 15.0
+    worker_online_timeout_seconds: float = 120.0
+    boot_grace_seconds: float = 300.0
+    spin_up_cooldown_seconds: float = 30.0
+    idle_timeout_minutes: float = 15.0
+    max_worker_age_hours: float = 16.0
+    poll_interval_seconds: float = 15.0
+
+    keepalive_tick_seconds: float = 20.0
+    keepalive_rotate_seconds: float = 90.0
+    keepalive_exec_timeout_seconds: float = 140.0
+    keepalive_os_timeout_seconds: float = 175.0
+    keepalive_max_consecutive_misses: int = 2
+
+    bootstrap_exec_timeout_seconds: float = 300.0
+    bootstrap_os_timeout_seconds: float = 360.0
+
+    state_dir: str = "/var/lib/clearml-colab-autoscaler"
+
+    def validate(self) -> None:
+        if not self.session_prefix or ":" in self.session_prefix or "/" in self.session_prefix:
+            raise ConfigError("session_prefix must be non-empty and must not contain ':' or '/'")
+        if not self.workers_prefix or ":" in self.workers_prefix or "/" in self.workers_prefix:
+            raise ConfigError("workers_prefix must be non-empty and must not contain ':' or '/'")
+        if not self.resource_name or ":" in self.resource_name or "/" in self.resource_name:
+            raise ConfigError("resource_name must be non-empty and must not contain ':' or '/'")
+        if not self.queues:
+            raise ConfigError("queues must not be empty")
+        if not self.tier_fallback:
+            raise ConfigError("tier_fallback must not be empty")
+        if any(":" in tier or not tier.strip() for tier in self.tier_fallback):
+            raise ConfigError("tier_fallback entries must be non-empty and colon-free")
+        if self.max_workers < 1:
+            raise ConfigError("max_workers must be >= 1")
+        if self.max_account_l4 < 0:
+            raise ConfigError("max_account_l4 must be >= 0")
+        if self.keepalive_max_consecutive_misses < 1:
+            raise ConfigError("keepalive max_consecutive_misses must be >= 1")
+        _require_positive(
+            "poll_interval_seconds",
+            self.poll_interval_seconds,
+            "free_worker_grace_seconds",
+            self.free_worker_grace_seconds,
+            "min_queue_wait_seconds",
+            self.min_queue_wait_seconds,
+            "worker_online_timeout_seconds",
+            self.worker_online_timeout_seconds,
+            "boot_grace_seconds",
+            self.boot_grace_seconds,
+            "spin_up_cooldown_seconds",
+            self.spin_up_cooldown_seconds,
+            "idle_timeout_minutes",
+            self.idle_timeout_minutes,
+            "max_worker_age_hours",
+            self.max_worker_age_hours,
+            "preemption_wait_seconds",
+            self.preemption_wait_seconds,
+        )
+        try:
+            validate_keepalive_timeouts(
+                os_timeout=self.keepalive_os_timeout_seconds,
+                exec_timeout=self.keepalive_exec_timeout_seconds,
+                rotate_sec=self.keepalive_rotate_seconds,
+                tick_sec=self.keepalive_tick_seconds,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        if not (
+            self.bootstrap_os_timeout_seconds
+            > self.bootstrap_exec_timeout_seconds
+            > 0
+        ):
+            raise ConfigError(
+                "bootstrap timeout invariant violated: "
+                "os_timeout > exec_timeout > 0 "
+                f"({self.bootstrap_os_timeout_seconds} > "
+                f"{self.bootstrap_exec_timeout_seconds})"
+            )
+
+    @property
+    def state_path(self) -> Path:
+        return Path(self.state_dir) / "state.json"
+
+    def worker_endpoints(self) -> tuple[str, str, str]:
+        """URLs a Colab VM must use. Never fall back silently to a LAN-only host in logs."""
+        return (
+            self.worker_api_server or self.api_server,
+            self.worker_web_server or self.web_server,
+            self.worker_files_server or self.files_server,
+        )
+
+
+def _require_positive(name: str, value: float, *rest: Any) -> None:
+    pairs = (name, value, *rest)
+    if len(pairs) % 2:
+        raise ConfigError("internal error: odd positive-check arguments")
+    for index in range(0, len(pairs), 2):
+        field_name = pairs[index]
+        field_value = pairs[index + 1]
+        if not isinstance(field_value, (int, float)) or field_value <= 0:
+            raise ConfigError(f"{field_name} must be > 0")
+
+
+def _flatten(raw: Mapping[str, Any]) -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key in _SECTIONS:
+            if not isinstance(value, Mapping):
+                raise ConfigError(f"section {key!r} must be a mapping")
+            for sub_key, sub_value in value.items():
+                field_name = _SECTIONS[key].get(str(sub_key))
+                if field_name is None:
+                    raise ConfigError(f"unknown config key {key}.{sub_key}")
+                flat[field_name] = sub_value
+            continue
+        if key in _FIELD_NAMES:
+            flat[key] = value
+            continue
+        raise ConfigError(f"unknown config key {key!r}")
+    return flat
+
+
+def _field_types() -> dict[str, Any]:
+    return {item.name: item.type for item in fields(ScalerConfig)}
+
+
+def _coerce(field_name: str, value: Any) -> Any:
+    annotation = _field_types()[field_name]
+    if annotation in {"list[str]", list[str]} or str(annotation).startswith("list["):
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        if isinstance(value, (list, tuple)):
+            return [str(part) for part in value]
+        raise ConfigError(f"{field_name} must be a list or comma-separated string")
+    if annotation == "bool" or annotation is bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"1", "true", "yes", "on"}:
+                return True
+            if lowered in {"0", "false", "no", "off"}:
+                return False
+            raise ConfigError(f"{field_name} must be a boolean, got {value!r}")
+        return bool(value)
+    if annotation == "int" or annotation is int:
+        return int(value)
+    if annotation == "float" or annotation is float:
+        return float(value)
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _apply_env(data: dict[str, Any], environ: Mapping[str, str]) -> None:
+    for env_name, field_name in _CLEARML_ENV.items():
+        if env_name in environ and environ[env_name] != "":
+            data[field_name] = environ[env_name]
+    for field_name in _FIELD_NAMES:
+        env_name = f"COLAB_SCALER_{field_name.upper()}"
+        if env_name in environ and environ[env_name] != "":
+            data[field_name] = environ[env_name]
+
+
+def config_from_mapping(
+    raw: Mapping[str, Any],
+    environ: Mapping[str, str] | None = None,
+) -> ScalerConfig:
+    data = _flatten(raw)
+    if environ is not None:
+        _apply_env(data, environ)
+    coerced = {key: _coerce(key, value) for key, value in data.items()}
+    config = ScalerConfig(**coerced)
+    config.validate()
+    register_secrets(config.secret_key, config.git_pass, config.auth_token)
+    return config
+
+
+def load_config(
+    path: str | Path,
+    environ: Mapping[str, str] | None = None,
+) -> ScalerConfig:
+    """Load YAML, then apply ``COLAB_SCALER_*`` and standard ``CLEARML_*`` overrides."""
+    config_path = Path(path)
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except OSError as exc:
+        raise ConfigError(f"cannot read config {config_path}: {exc}") from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {config_path}: {exc}") from exc
+    if not isinstance(raw, Mapping):
+        raise ConfigError("config root must be a mapping")
+    return config_from_mapping(raw, environ if environ is not None else os.environ)
+
+
+def apply_clearml_env(config: ScalerConfig) -> None:
+    """Point the ClearML SDK at the scaler's API, not at a developer's laptop conf.
+
+    Worker VMs do not use these values. They receive ``worker_*`` URLs in their
+    own ``clearml.conf``.
+    """
+    os.environ["CLEARML_API_HOST"] = config.api_server
+    os.environ["CLEARML_WEB_HOST"] = config.web_server
+    os.environ["CLEARML_FILES_HOST"] = config.files_server
+    if config.access_key:
+        os.environ["CLEARML_API_ACCESS_KEY"] = config.access_key
+    if config.secret_key:
+        os.environ["CLEARML_API_SECRET_KEY"] = config.secret_key
+    if config.auth_token:
+        os.environ["CLEARML_AUTH_TOKEN"] = config.auth_token

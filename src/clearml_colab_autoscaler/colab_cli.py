@@ -1,0 +1,256 @@
+"""Mockable wrapper around the ``colab`` binary.
+
+This is the only module that invokes ``colab``. ``create_session`` never applies
+a short kill timeout: a killed ``POST /tun/m/assign`` can leave an invisible
+billing orphan. Listing, stopping, and exec have explicit timeouts, and a
+non-zero ``colab sessions`` is a transient error — never "zero sessions".
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import threading
+from dataclasses import dataclass
+
+from .redact import redact
+
+DEFAULT_LIST_TIMEOUT = 30.0
+DEFAULT_STOP_TIMEOUT = 60.0
+
+_SESSION_RE_PARTS = (
+    r"^\[(?P<name>[^\]]+)\]\s+",
+    r"(?P<endpoint>\S+)\s+\|\s+",
+    r"Hardware:\s*(?P<hardware>.*?)\s+\|\s+",
+    r"Shape:\s*(?P<shape>.*?)\s+\|\s+",
+    r"Variant:\s*(?P<variant>\S+)",
+    r"(?:\s+\|\s+Status:\s*(?P<status>.*?))?\s*$",
+)
+SESSION_LINE_RE = re.compile("".join(_SESSION_RE_PARTS))
+
+_ALLOCATION_MARKERS = (
+    "503",
+    "502",
+    "504",
+    "412",
+    "429",
+    "TooManyAssignmentsError",
+    "Allocation refused",
+    "QUOTA_DENIED",
+    "DENYLISTED",
+    "UNAVAILABLE",
+    "ReadTimeout",
+)
+
+
+class ColabError(RuntimeError):
+    def __init__(self, message: str) -> None:
+        super().__init__(redact(message))
+
+
+class ColabTransientError(ColabError):
+    """``colab sessions`` failed. Callers must not treat this as an empty fleet."""
+
+
+class ColabAllocationError(ColabError):
+    """Capacity or 503 failure from ``colab new``. Safe to try the next GPU tier."""
+
+
+class ColabCommandError(ColabError):
+    """A colab command failed for a reason other than capacity."""
+
+
+class ColabTimeoutError(ColabError):
+    """The local process group was killed after ``os_timeout``."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class ColabSession:
+    name: str
+    endpoint_id: str
+    hardware: str
+    shape: str
+    variant: str
+
+
+def parse_sessions(text: str) -> list[ColabSession]:
+    """Parse ``colab sessions`` output, ignoring banners and blank lines."""
+    sessions: list[ColabSession] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("[colab]"):
+            continue
+        match = SESSION_LINE_RE.match(line)
+        if not match:
+            continue
+        sessions.append(
+            ColabSession(
+                name=match.group("name"),
+                endpoint_id=match.group("endpoint"),
+                hardware=match.group("hardware").strip(),
+                shape=match.group("shape").strip(),
+                variant=match.group("variant").strip(),
+            )
+        )
+    return sessions
+
+
+def _is_allocation_failure(text: str) -> bool:
+    return any(marker in text for marker in _ALLOCATION_MARKERS)
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+class ColabCLI:
+    """Subprocess facade. Tests inject a fake; production uses ``colab --auth=adc``."""
+
+    def __init__(self, colab_bin: str = "colab", auth_mode: str = "adc") -> None:
+        self.colab_bin = colab_bin
+        self.auth_mode = auth_mode
+        self._active: dict[str, subprocess.Popen[str]] = {}
+        self._lock = threading.Lock()
+
+    def list_sessions(self, timeout: float = DEFAULT_LIST_TIMEOUT) -> list[ColabSession]:
+        try:
+            result = self._run(["sessions"], timeout=timeout)
+        except ColabTimeoutError as exc:
+            raise ColabTransientError(str(exc)) from exc
+        if result.returncode != 0:
+            detail = result.stderr or result.stdout or "colab sessions failed"
+            raise ColabTransientError(detail)
+        return parse_sessions(result.stdout)
+
+    def create_session(self, name: str, tier: str, *, high_mem: bool = False) -> CommandResult:
+        """Allocate a runtime. There is intentionally no kill timeout.
+
+        ``COLAB_CLI_ASSIGN_RETRIES=0`` makes 503 / TooManyAssignmentsError return
+        immediately instead of retrying inside the CLI.
+        """
+        args = ["new", "-s", name, "--gpu", tier]
+        if high_mem:
+            args.append("--high-mem")
+        result = self._run(
+            args,
+            timeout=None,
+            extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"},
+        )
+        if result.returncode != 0:
+            blob = f"{result.stdout}\n{result.stderr}"
+            if _is_allocation_failure(blob):
+                raise ColabAllocationError(blob)
+            raise ColabCommandError(blob or "colab new failed")
+        return result
+
+    def stop_session(self, name: str, timeout: float = DEFAULT_STOP_TIMEOUT) -> CommandResult:
+        result = self._run(["stop", "-s", name], timeout=timeout)
+        if result.returncode != 0:
+            detail = result.stderr or result.stdout or "colab stop failed"
+            raise ColabCommandError(detail)
+        return result
+
+    def exec_file(
+        self,
+        session: str,
+        script_path: str,
+        *,
+        exec_timeout: float,
+        os_timeout: float,
+    ) -> CommandResult:
+        """Run a local file on the remote kernel.
+
+        ``os_timeout`` is the local process-group kill. It must be strictly
+        greater than the remote ``--timeout`` so a half-open WebSocket cannot
+        outlive the call.
+        """
+        if not os_timeout > exec_timeout > 0:
+            raise ValueError(
+                "exec timeout invariant violated: "
+                f"os_timeout ({os_timeout}) > exec_timeout ({exec_timeout}) > 0"
+            )
+        args = [
+            "exec",
+            "-s",
+            session,
+            "--timeout",
+            str(int(exec_timeout) if float(exec_timeout).is_integer() else exec_timeout),
+            "-f",
+            script_path,
+        ]
+        result = self._run(args, timeout=os_timeout, cancel_key=f"exec:{session}")
+        if result.returncode != 0:
+            detail = result.stderr or result.stdout or "colab exec failed"
+            raise ColabCommandError(detail)
+        return result
+
+    def cancel(self, key: str) -> None:
+        """Kill a local in-flight command. Does not stop the remote Colab session."""
+        with self._lock:
+            proc = self._active.get(key)
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc)
+
+    def _run(
+        self,
+        args: list[str],
+        *,
+        timeout: float | None,
+        extra_env: dict[str, str] | None = None,
+        cancel_key: str | None = None,
+    ) -> CommandResult:
+        cmd = [self.colab_bin, f"--auth={self.auth_mode}", *args]
+        env = os.environ.copy()
+        # Never inherit a higher assign-retry count. create_session sets 0 itself.
+        env.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        if cancel_key:
+            with self._lock:
+                self._active[cancel_key] = proc
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                _kill_process_group(proc)
+                stdout, stderr = proc.communicate()
+                raise ColabTimeoutError(
+                    f"colab {' '.join(args)} exceeded os timeout {timeout}s: {stderr or stdout}"
+                ) from exc
+            return CommandResult(
+                returncode=proc.returncode if proc.returncode is not None else 1,
+                stdout=stdout or "",
+                stderr=stderr or "",
+            )
+        finally:
+            if cancel_key:
+                with self._lock:
+                    self._active.pop(cancel_key, None)

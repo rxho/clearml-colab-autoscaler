@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from clearml.automation.auto_scaler import WorkerId
+from clearml.automation.cloud_driver import CloudDriver
+
+from clearml_colab_autoscaler.colab_cli import (
+    ColabAllocationError,
+    ColabCommandError,
+    ColabSession,
+    ColabTransientError,
+    CommandResult,
+)
+from clearml_colab_autoscaler.driver import ColabDriver
+
+QUEUES = ["colab-p0", "colab-p1", "colab-p2"]
+
+
+def assert_config_file_before_daemon(script: str) -> None:
+    command = "clearml-agent --config-file /root/clearml.conf daemon"
+    assert command in script
+    assert script.index("--config-file /root/clearml.conf") < script.index(" daemon ")
+
+
+def make_driver(**overrides: object) -> ColabDriver:
+    cli = overrides.pop("cli", MagicMock())
+    keepalive = overrides.pop("keepalive_manager", MagicMock())
+    values: dict[str, object] = {
+        "git_user": "git-user",
+        "git_pass": "git-password-value",
+        "extra_clearml_conf": "agent.extra: true",
+        "api_server": "http://apiserver:8008",
+        "web_server": "http://webserver:8080",
+        "files_server": "http://fileserver:8081",
+        "access_key": "access-key",
+        "secret_key": "super-secret-value",
+        "auth_token": "",
+        "extra_vm_bash_script": "echo bootstrap-extra",
+        "docker_image": "",
+        "worker_api_server": "https://clearml-api.example",
+        "worker_web_server": "https://clearml.example",
+        "worker_files_server": "https://clearml-files.example",
+        "queues": list(QUEUES),
+        "cli": cli,
+        "keepalive_manager": keepalive,
+    }
+    values.update(overrides)
+    return ColabDriver(**values)
+
+
+def _capture_exec(cli: MagicMock) -> list[str]:
+    scripts: list[str] = []
+
+    def exec_file(session: str, path: str, **kwargs: object) -> CommandResult:
+        scripts.append(Path(path).read_text(encoding="utf-8"))
+        return CommandResult(0, "ok", "")
+
+    cli.exec_file.side_effect = exec_file
+    return scripts
+
+
+def test_driver_is_cloud_driver_and_implements_abstract_api() -> None:
+    driver = make_driver()
+    assert isinstance(driver, CloudDriver)
+    assert driver.kind() == "Colab"
+    assert driver.instance_type_key() == "gpu_tier"
+    assert driver.instance_id_command() == 'echo "${COLAB_SESSION_NAME:-unknown}"'
+
+
+def test_from_config_does_not_open_a_clearml_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Session() must not be constructed when hosts are explicit")
+
+    monkeypatch.setattr("clearml.backend_api.session.Session", boom)
+    driver = ColabDriver.from_config(
+        {
+            "hyper_params": {
+                "git_user": "git-user",
+                "git_pass": "git-password-value",
+                "default_docker_image": "",
+                "tags": "",
+                "workers_prefix": "cml-colab",
+            },
+            "configurations": {
+                "extra_clearml_conf": "",
+                "extra_vm_bash_script": "",
+            },
+            "api_server": "http://apiserver:8008",
+            "web_server": "http://webserver:8080",
+            "files_server": "http://fileserver:8081",
+            "worker_api_server": "https://clearml-api.example",
+            "access_key": "access-key",
+            "secret_key": "super-secret-value",
+            "session_prefix": "cml-colab-",
+            "queues": QUEUES,
+            "tier_fallback": ["L4", "G4", "T4"],
+            "max_account_l4": 2,
+        }
+    )
+    assert isinstance(driver, CloudDriver)
+    assert driver.kind() == "Colab"
+    assert driver.worker_api_server == "https://clearml-api.example"
+    assert driver.workers_prefix == "cml-colab"
+
+
+def test_worker_id_matches_clearml_regex() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.return_value = CommandResult(0, "ready", "")
+    scripts = _capture_exec(cli)
+    session_name = driver.spin_up_worker(
+        resource={"queues": QUEUES, "tier_fallback": ["L4"]},
+        worker_prefix="cml-colab",
+        queue_name="colab-p0",
+        task_id="",
+    )
+    assert session_name is not None
+    assert ":" not in session_name
+    assert "/" not in session_name
+    assert session_name.startswith("cml-colab-l4-")
+    worker_id = driver.last_metadata["worker_id"]
+    parsed = WorkerId(worker_id)
+    assert parsed.prefix == "cml-colab"
+    assert parsed.name == "gpu"
+    assert parsed.instance_type == "L4"
+    assert parsed.cloud_id == session_name
+    assert worker_id == f"cml-colab:gpu:L4:{session_name}"
+    assert scripts
+
+
+def test_tier_fallback_on_allocation_errors() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        if tier in {"L4", "G4"}:
+            raise ColabAllocationError("HTTP 503 TooManyAssignmentsError")
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    session_name = driver.spin_up_worker(
+        {"tier_fallback": ["L4", "G4", "T4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert attempted == ["L4", "G4", "T4"]
+    assert session_name is not None
+    assert "-t4-" in session_name
+    assert driver.last_metadata["tier"] == "T4"
+    driver.keepalive_manager.start.assert_called_once_with(session_name)
+
+
+def test_l4_cap_counts_unmanaged_sibling_sessions() -> None:
+    driver = make_driver(max_account_l4=2)
+    cli = driver.cli
+    cli.list_sessions.return_value = [
+        ColabSession("manual-l4", "ep-1", "L4", "standard", "GPU"),
+        ColabSession("notebook-l4", "ep-2", "L4", "standard", "GPU"),
+    ]
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    session_name = driver.spin_up_worker(
+        {"tier_fallback": ["L4", "G4", "T4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert "L4" not in attempted
+    assert attempted[0] == "G4"
+    assert session_name is not None
+    assert session_name.startswith("cml-colab-g4-")
+    cli.stop_session.assert_not_called()
+
+
+def test_prefix_guard_refuses_unmanaged_session() -> None:
+    driver = make_driver()
+    with pytest.raises(ValueError, match="manual-l4"):
+        driver.spin_down_worker("manual-l4")
+    driver.cli.stop_session.assert_not_called()
+    driver.keepalive_manager.stop.assert_not_called()
+
+
+def test_bootstrap_failure_stops_orphan() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.return_value = CommandResult(0, "ready", "")
+    cli.exec_file.side_effect = ColabCommandError("bootstrap failed")
+    session_name = driver.spin_up_worker(
+        {"tier_fallback": ["T4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert session_name is None
+    stopped = cli.stop_session.call_args.args[0]
+    assert stopped.startswith("cml-colab-")
+    driver.keepalive_manager.start.assert_not_called()
+    driver.keepalive_manager.stop.assert_called_once_with(stopped)
+
+
+def test_bootstrap_uses_worker_urls_priority_queues_and_site_packages() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.return_value = CommandResult(0, "ready", "")
+    scripts = _capture_exec(cli)
+    driver.spin_up_worker(
+        {"tier_fallback": ["L4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    script = scripts[0]
+    compile(script, "bootstrap.py", "exec")
+    assert "https://clearml-api.example" in script
+    assert "https://clearml.example" in script
+    assert "https://clearml-files.example" in script
+    assert "http://apiserver:8008" not in script
+    assert "agent.package_manager.system_site_packages: true" in script
+    assert "--queue colab-p0 colab-p1 colab-p2" in script
+    assert_config_file_before_daemon(script)
+    assert "COLAB_SESSION_NAME=" in script
+    assert "sleep 1" in script
+    assert "kill -0" in script
+    assert "--foreground" in script
+    assert "nohup" in script
+    assert "CLEARML_WORKER_ID=" in script
+    assert "/content/clearml_agent.log" in script
+    assert "/content/clearml_agent.pid" in script
+    assert "/content/colab_scaler_meta.json" in script
+    assert "sys.executable, '-m', 'pip', 'install'" in script
+    assert "--disable-pip-version-check" in script
+    assert "clearml-agent" in script
+    assert "echo bootstrap-extra" in script
+    assert "super-secret-value" not in script or "secret_key" in script
+    # The VM conf must contain the secret, but logs must not.
+    assert "super-secret-value" in script
+
+
+def test_high_mem_flag_for_configured_tier() -> None:
+    driver = make_driver(high_mem_tiers=["T4"])
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    seen: dict[str, object] = {}
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        seen["tier"] = tier
+        seen["high_mem"] = high_mem
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    driver.spin_up_worker(
+        {"tier_fallback": ["T4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert seen == {"tier": "T4", "high_mem": True}
+
+
+def test_spin_down_retries_verification_once() -> None:
+    driver = make_driver()
+    session = ColabSession("cml-colab-l4-abc123", "ep", "L4", "standard", "GPU")
+    driver.cli.list_sessions.side_effect = [[session], []]
+    driver.spin_down_worker("cml-colab-l4-abc123")
+    assert driver.cli.stop_session.call_count == 2
+    driver.keepalive_manager.stop.assert_called_once_with("cml-colab-l4-abc123")
+
+
+def test_anonymous_l4_counts_toward_cap_and_is_prefix_guarded() -> None:
+    from clearml_colab_autoscaler.colab_cli import parse_sessions
+
+    parsed = parse_sessions("[?] ep-orphan | Hardware: L4 | Shape: Standard | Variant: GPU\n")
+    assert parsed[0].name == "?"
+    assert parsed[0].hardware == "L4"
+    driver = make_driver(max_account_l4=2)
+    cli = driver.cli
+    cli.list_sessions.return_value = [
+        parsed[0],
+        ColabSession("manual-l4", "ep-2", "L4", "standard", "GPU"),
+    ]
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    session_name = driver.spin_up_worker(
+        {"tier_fallback": ["L4", "G4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert "L4" not in attempted
+    assert session_name is not None and session_name.startswith("cml-colab-g4-")
+    with pytest.raises(ValueError, match=r"\?"):
+        driver.spin_down_worker("?")
+    for call in cli.stop_session.call_args_list:
+        assert call.args[0] != "?"
+
+
+def test_quota_and_timeout_markers_fall_through_tiers() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        if tier == "L4":
+            raise RuntimeError("HTTP 412 QUOTA_DENIED")
+        if tier == "G4":
+            raise RuntimeError("429 UNAVAILABLE ReadTimeout")
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    session_name = driver.spin_up_worker(
+        {"tier_fallback": ["L4", "G4", "T4"], "queues": QUEUES},
+        "cml-colab",
+        "colab-p0",
+        "",
+    )
+    assert attempted == ["L4", "G4", "T4"]
+    assert session_name is not None
+    assert "-t4-" in session_name
+
+
+def test_stop_is_verified_only_when_listing_omits_the_session() -> None:
+    driver = make_driver()
+    session = ColabSession("cml-colab-l4-abc123", "ep", "L4", "standard", "GPU")
+    driver.cli.list_sessions.side_effect = ColabTransientError("SSLEOFError")
+    driver.spin_down_worker("cml-colab-l4-abc123")
+    assert driver.last_stop_verified is False
+
+    driver.cli.list_sessions.side_effect = [[session], [session]]
+    driver.spin_down_worker("cml-colab-l4-abc123")
+    assert driver.last_stop_verified is False
+
+    driver.cli.list_sessions.side_effect = [[session], []]
+    driver.spin_down_worker("cml-colab-l4-abc123")
+    assert driver.last_stop_verified is True
+
+
+def test_spin_down_logs_if_still_listed(caplog: pytest.LogCaptureFixture) -> None:
+    driver = make_driver()
+    session = ColabSession("cml-colab-l4-abc123", "ep", "L4", "standard", "GPU")
+    driver.cli.list_sessions.return_value = [session]
+    caplog.set_level("ERROR")
+    driver.spin_down_worker("cml-colab-l4-abc123")
+    assert driver.cli.stop_session.call_count == 2
+    assert "still listed after stop retry" in caplog.text

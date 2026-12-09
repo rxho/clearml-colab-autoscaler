@@ -1,0 +1,631 @@
+"""Official ClearML ``CloudDriver`` for Colab GPU runtimes.
+
+Safety invariants enforced here:
+
+* Session names are colon-free so they fit ClearML's ``WorkerId`` regex.
+* ``colab new`` is never wrapped in a short timeout, and assign retries are 0.
+* Account-wide L4 usage, including unmanaged sibling sessions, is counted
+  before an L4 allocation is attempted.
+* ``spin_down_worker`` refuses any id that does not start with ``session_prefix``.
+* A bootstrap failure immediately stops the VM it just allocated.
+* Colab VMs receive worker-facing public ClearML URLs, not the scaler's LAN hosts.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+import shlex
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import attr
+from clearml.automation.auto_scaler import WorkerId
+from clearml.automation.cloud_driver import CloudDriver
+
+from .colab_cli import (
+    ColabAllocationError,
+    ColabCLI,
+    ColabSession,
+    ColabTransientError,
+)
+from .keepalive import KeepaliveManager
+from .redact import redact, register_secrets
+
+logger = logging.getLogger("clearml_colab_autoscaler.driver")
+
+_ALLOCATION_MARKERS = (
+    "503",
+    "502",
+    "504",
+    "412",
+    "429",
+    "TooManyAssignmentsError",
+    "Allocation refused",
+    "QUOTA_DENIED",
+    "DENYLISTED",
+    "UNAVAILABLE",
+    "ReadTimeout",
+)
+_UNSAFE_ID = re.compile(r"[\s\x00-\x1f'\"\\;|&$`<>]")
+
+
+def render_clearml_conf(
+    *,
+    api_server: str,
+    web_server: str,
+    files_server: str,
+    access_key: str,
+    secret_key: str,
+    git_user: str = "",
+    git_pass: str = "",
+    extra_clearml_conf: str = "",
+) -> str:
+    """HOCON conf written to ``/root/clearml.conf`` inside the Colab VM."""
+    lines = [
+        "api {",
+        f"    api_server: {json.dumps(api_server)}",
+        f"    web_server: {json.dumps(web_server)}",
+        f"    files_server: {json.dumps(files_server)}",
+        "    credentials {",
+        f"        access_key: {json.dumps(access_key)}",
+        f"        secret_key: {json.dumps(secret_key)}",
+        "    }",
+        "}",
+        "agent {",
+    ]
+    if git_user:
+        lines.append(f"    git_user: {json.dumps(git_user)}")
+    if git_pass:
+        lines.append(f"    git_pass: {json.dumps(git_pass)}")
+    lines.extend(
+        [
+            "}",
+            "agent.package_manager.system_site_packages: true",
+        ]
+    )
+    if extra_clearml_conf.strip():
+        lines.append(extra_clearml_conf.rstrip())
+    return "\n".join(lines) + "\n"
+
+
+def render_bootstrap_script(
+    *,
+    conf_text: str,
+    extra_bash: str,
+    launch_bash: str,
+    metadata: dict[str, Any],
+) -> str:
+    """Python file executed by ``colab exec -f``. The kernel is not a shell."""
+    payload = {
+        "conf": conf_text,
+        "extra_bash": extra_bash,
+        "launch": launch_bash,
+        "meta": metadata,
+    }
+    encoded = json.dumps(payload)
+    return (
+        "import json\n"
+        "import os\n"
+        "import subprocess\n"
+        "import sys\n"
+        f"PAYLOAD = json.loads({encoded!r})\n"
+        "os.makedirs('/root', exist_ok=True)\n"
+        "os.makedirs('/content', exist_ok=True)\n"
+        "with open('/root/clearml.conf', 'w', encoding='utf-8') as handle:\n"
+        "    handle.write(PAYLOAD['conf'])\n"
+        "os.chmod('/root/clearml.conf', 0o600)\n"
+        "with open('/content/colab_scaler_meta.json', 'w', encoding='utf-8') as handle:\n"
+        "    json.dump(PAYLOAD['meta'], handle)\n"
+        "if subprocess.call([sys.executable, '-c', 'import clearml_agent']) != 0:\n"
+        "    subprocess.check_call([\n"
+        "        sys.executable, '-m', 'pip', 'install', '-q',\n"
+        "        '--disable-pip-version-check', 'clearml-agent',\n"
+        "    ])\n"
+        "extra = PAYLOAD['extra_bash'].strip()\n"
+        "if extra:\n"
+        "    subprocess.check_call(['bash', '-lc', extra])\n"
+        "subprocess.check_call(['bash', '-lc', PAYLOAD['launch']])\n"
+    )
+
+
+def _daemon_launch(worker_id: str, session_name: str, queues: list[str]) -> str:
+    """Launch the agent. ``--config-file`` is a top-level clearml-agent flag.
+
+    Putting it after ``daemon`` makes clearml-agent  exit 2 with
+    ``unrecognized arguments: --config-file``. A one-second ``kill -0`` check
+    turns an immediate crash into a bootstrap failure so the VM is stopped.
+    """
+    quoted_queues = " ".join(shlex.quote(queue) for queue in queues)
+    quoted_worker = shlex.quote(worker_id)
+    quoted_session = shlex.quote(session_name)
+    return (
+        "nohup env "
+        f"CLEARML_WORKER_ID={quoted_worker} "
+        f"COLAB_SESSION_NAME={quoted_session} "
+        "clearml-agent --config-file /root/clearml.conf daemon "
+        f"--queue {quoted_queues} "
+        "--foreground "
+        "> /content/clearml_agent.log 2>&1 & "
+        'pid=$!; echo "$pid" > /content/clearml_agent.pid; '
+        "sleep 1; "
+        'if ! kill -0 "$pid" 2>/dev/null; then '
+        "echo 'clearml-agent exited immediately'; "
+        "tail -n 80 /content/clearml_agent.log; "
+        "exit 1; "
+        "fi"
+    )
+
+
+def _is_allocation_failure(exc: BaseException) -> bool:
+    if isinstance(exc, ColabAllocationError):
+        return True
+    text = str(exc)
+    return any(marker in text for marker in _ALLOCATION_MARKERS)
+
+
+def _count_l4(sessions: list[ColabSession]) -> int:
+    return sum(1 for session in sessions if session.hardware.strip().upper() == "L4")
+
+
+@attr.s
+class ColabDriver(CloudDriver):
+    """ClearML cloud driver that allocates Colab GPU sessions."""
+
+    worker_api_server = attr.ib(default="")
+    worker_web_server = attr.ib(default="")
+    worker_files_server = attr.ib(default="")
+    colab_bin = attr.ib(default="colab")
+    auth_mode = attr.ib(default="adc")
+    session_prefix = attr.ib(default="cml-colab-")
+    workers_prefix = attr.ib(default="cml-colab")
+    resource_name = attr.ib(default="gpu")
+    tier_fallback = attr.ib(factory=lambda: ["L4", "G4", "T4"])
+    high_mem_tiers = attr.ib(factory=list)
+    max_account_l4 = attr.ib(default=2)
+    queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
+    cli = attr.ib(default=None)
+    keepalive_manager = attr.ib(default=None)
+    bootstrap_exec_timeout = attr.ib(default=300.0)
+    bootstrap_os_timeout = attr.ib(default=360.0)
+    keepalive_tick_seconds = attr.ib(default=20.0)
+    keepalive_rotate_seconds = attr.ib(default=90.0)
+    keepalive_exec_timeout_seconds = attr.ib(default=140.0)
+    keepalive_os_timeout_seconds = attr.ib(default=175.0)
+
+    def __attrs_post_init__(self) -> None:
+        # Do not call CloudDriver.__attrs_post_init__: that constructs a ClearML
+        # Session from the scaler host's conf and would bake LAN endpoints into
+        # later helpers. Colab VMs get an explicit worker-facing conf instead.
+        self.scaler = None
+        self.last_metadata: dict[str, Any] | None = None
+        self.last_stop_verified = False
+        register_secrets(self.secret_key, self.git_pass, self.auth_token)
+        if self.cli is None:
+            self.cli = ColabCLI(colab_bin=self.colab_bin, auth_mode=self.auth_mode)
+        if self.keepalive_manager is None:
+            self.keepalive_manager = KeepaliveManager(
+                self.cli,
+                session_prefix=self.session_prefix,
+                tick_sec=self.keepalive_tick_seconds,
+                rotate_sec=self.keepalive_rotate_seconds,
+                exec_timeout=self.keepalive_exec_timeout_seconds,
+                os_timeout=self.keepalive_os_timeout_seconds,
+            )
+
+    def kind(self) -> str:
+        return "Colab"
+
+    def instance_type_key(self) -> str:
+        return "gpu_tier"
+
+    def instance_id_command(self) -> str:
+        return 'echo "${COLAB_SESSION_NAME:-unknown}"'
+
+    @property
+    def logger(self) -> logging.Logger:  # type: ignore[override]
+        scaler = getattr(self, "scaler", None)
+        scaler_logger = getattr(scaler, "logger", None) if scaler is not None else None
+        if scaler_logger is not None:
+            return scaler_logger
+        return logger
+
+    def spin_up_worker(
+        self,
+        resource: dict,
+        worker_prefix: str,
+        queue_name: str,
+        task_id: str,
+    ) -> str | None:
+        tiers = self.resolve_tiers(resource)
+        queues = self.resolve_queues(resource, queue_name)
+        try:
+            sessions = self.cli.list_sessions()
+        except ColabTransientError:
+            self.logger.error(
+                "refusing to allocate: colab sessions failed, L4 cap is unknown"
+            )
+            raise
+        active_l4 = _count_l4(sessions)
+        existing = {session.name for session in sessions}
+        configured_high_mem = resource.get("high_mem_tiers") or self.high_mem_tiers
+        high_mem_tiers = {tier.upper() for tier in configured_high_mem}
+        cap = int(resource.get("max_account_l4", self.max_account_l4))
+
+        for tier in tiers:
+            if tier.upper() == "L4" and active_l4 >= cap:
+                self.logger.info(
+                    "skipping L4: active L4 sessions %s >= max_account_l4 %s",
+                    active_l4,
+                    cap,
+                )
+                continue
+            session_name = self.make_session_name(tier, existing)
+            worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
+            high_mem = tier.upper() in high_mem_tiers
+            try:
+                self.cli.create_session(session_name, tier, high_mem=high_mem)
+            except Exception as exc:
+                if _is_allocation_failure(exc):
+                    self.logger.info(
+                        "allocation failed for tier %s (%s); trying next tier",
+                        tier,
+                        redact(str(exc)),
+                    )
+                    continue
+                self.logger.error(
+                    "colab new failed for tier %s: %s",
+                    tier,
+                    redact(str(exc)),
+                )
+                return None
+            try:
+                self._bootstrap(
+                    session_name=session_name,
+                    worker_id=worker_id,
+                    tier=tier,
+                    queues=queues,
+                    task_id=task_id or "",
+                )
+            except Exception as exc:
+                self.logger.error(
+                    "bootstrap failed for %s: %s",
+                    session_name,
+                    redact(str(exc)),
+                )
+                try:
+                    self.spin_down_worker(session_name)
+                except Exception as cleanup_exc:
+                    self.logger.error(
+                        "failed to clean up %s after bootstrap error: %s",
+                        session_name,
+                        redact(str(cleanup_exc)),
+                    )
+                return None
+            self.keepalive_manager.start(session_name)
+            created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.last_metadata = {
+                "session_name": session_name,
+                "worker_id": worker_id,
+                "tier": tier,
+                "created_at_utc": created_at_utc,
+                "queues": list(queues),
+                "task_id": task_id or "",
+            }
+            self.logger.info(
+                "allocated %s tier %s worker %s",
+                session_name,
+                tier,
+                worker_id,
+            )
+            return session_name
+        self.logger.error("all GPU tiers failed allocation: %s", ", ".join(tiers))
+        return None
+
+    def spin_down_worker(self, instance_id: str) -> None:
+        """Stop one managed session. Non-managed ids never reach ``colab stop``."""
+        self.last_stop_verified = False
+        if not instance_id or not str(instance_id).startswith(self.session_prefix):
+            raise ValueError(
+                f"refusing to stop non-managed session {instance_id!r}; "
+                f"prefix guard requires {self.session_prefix!r}"
+            )
+        if _UNSAFE_ID.search(instance_id):
+            raise ValueError(f"refusing unsafe session id {instance_id!r}")
+        self.keepalive_manager.stop(instance_id)
+        try:
+            self.cli.stop_session(instance_id)
+        except Exception as exc:
+            self.logger.error("colab stop failed for %s: %s", instance_id, redact(str(exc)))
+        self._verify_stopped(instance_id)
+
+    def resolve_tiers(self, resource: dict | None) -> list[str]:
+        resource = resource or {}
+        if resource.get("tier_fallback"):
+            return [str(tier) for tier in resource["tier_fallback"]]
+        if resource.get("gpu_tier"):
+            return [str(resource["gpu_tier"])]
+        return [str(tier) for tier in self.tier_fallback]
+
+    def resolve_queues(self, resource: dict | None, queue_name: str) -> list[str]:
+        resource = resource or {}
+        if resource.get("queues"):
+            return [str(queue) for queue in resource["queues"]]
+        queues = [str(queue) for queue in self.queues]
+        if queue_name and queue_name not in queues:
+            queues.append(queue_name)
+        return queues
+
+    def make_session_name(self, tier: str, existing: set[str] | None = None) -> str:
+        taken = existing or set()
+        stem = self.session_prefix.rstrip("-")
+        for _ in range(8):
+            name = f"{stem}-{tier.lower()}-{secrets.token_hex(3)}"
+            if (
+                name not in taken
+                and name.startswith(self.session_prefix)
+                and ":" not in name
+                and "/" not in name
+            ):
+                return name
+        raise RuntimeError("failed to generate a unique colon-free session name")
+
+    def build_worker_id(
+        self,
+        worker_prefix: str,
+        tier: str,
+        session_name: str,
+        resource: dict | None = None,
+    ) -> str:
+        resource = resource or {}
+        resource_name = str(resource.get("resource_name") or self.resource_name)
+        parts = [part for part in (worker_prefix or "").split(":") if part]
+        if len(parts) >= 2:
+            prefix, name = parts[0], parts[1]
+        else:
+            prefix = worker_prefix or self.workers_prefix
+            name = resource_name
+        worker_id = f"{prefix}:{name}:{tier}:{session_name}"
+        parsed = WorkerId(worker_id)
+        if parsed.cloud_id != session_name:
+            raise ValueError(f"worker id {worker_id!r} is not WorkerId-compatible")
+        return worker_id
+
+    def _bootstrap(
+        self,
+        *,
+        session_name: str,
+        worker_id: str,
+        tier: str,
+        queues: list[str],
+        task_id: str,
+    ) -> None:
+        api_server = self.worker_api_server or self.api_server
+        web_server = self.worker_web_server or self.web_server
+        files_server = self.worker_files_server or self.files_server
+        created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        metadata = {
+            "session_name": session_name,
+            "worker_id": worker_id,
+            "tier": tier,
+            "created_at_utc": created_at_utc,
+            "task_id": task_id,
+            "queues": queues,
+        }
+        conf_text = render_clearml_conf(
+            api_server=api_server,
+            web_server=web_server,
+            files_server=files_server,
+            access_key=self.access_key or "",
+            secret_key=self.secret_key or "",
+            git_user=self.git_user or "",
+            git_pass=self.git_pass or "",
+            extra_clearml_conf=self.extra_clearml_conf or "",
+        )
+        # A non-empty task_id is recorded for single-task AutoScaler compatibility.
+        # The daemon watches the priority queues and claims the task; we do not
+        # also invoke ``execute``, which could run it twice.
+        script = render_bootstrap_script(
+            conf_text=conf_text,
+            extra_bash=self.extra_vm_bash_script or "",
+            launch_bash=_daemon_launch(worker_id, session_name, queues),
+            metadata=metadata,
+        )
+        path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".py",
+                prefix="colab-bootstrap-",
+                delete=False,
+                encoding="utf-8",
+            ) as handle:
+                handle.write(script)
+                path = handle.name
+            os_mode = 0o600
+            Path(path).chmod(os_mode)
+            self.cli.exec_file(
+                session_name,
+                path,
+                exec_timeout=self.bootstrap_exec_timeout,
+                os_timeout=self.bootstrap_os_timeout,
+            )
+        finally:
+            if path is not None:
+                Path(path).unlink(missing_ok=True)
+
+    def _verify_stopped(self, instance_id: str) -> None:
+        """Set ``last_stop_verified`` only when a successful listing omits the id."""
+        self.last_stop_verified = False
+        try:
+            sessions = self.cli.list_sessions()
+        except ColabTransientError as exc:
+            self.logger.error(
+                "cannot verify stop of %s: %s",
+                instance_id,
+                redact(str(exc)),
+            )
+            return
+        if not _listed(sessions, instance_id):
+            self.last_stop_verified = True
+            return
+        self.logger.warning("session %s still listed after stop; retrying once", instance_id)
+        try:
+            self.cli.stop_session(instance_id)
+        except Exception as exc:
+            self.logger.error(
+                "colab stop retry failed for %s: %s",
+                instance_id,
+                redact(str(exc)),
+            )
+        try:
+            sessions = self.cli.list_sessions()
+        except ColabTransientError as exc:
+            self.logger.error(
+                "cannot verify stop of %s after retry: %s",
+                instance_id,
+                redact(str(exc)),
+            )
+            return
+        if _listed(sessions, instance_id):
+            self.logger.error("session %s still listed after stop retry", instance_id)
+            return
+        self.last_stop_verified = True
+
+    @classmethod
+    def from_config(cls, config: dict) -> ColabDriver:
+        """Build a driver from a ClearML autoscaler dict or this project's mapping.
+
+        A live ``Session()`` is used only when the dict does not already carry
+        API hosts. Tests and the pool scaler pass hosts explicitly so importing
+        the scaler never dials ClearML just to construct the driver.
+        """
+        if not isinstance(config, dict):
+            raise TypeError("ColabDriver.from_config expects a dict")
+        if "hyper_params" in config or "configurations" in config:
+            return cls._from_clearml_dict(config)
+        from .config import config_from_mapping
+
+        return cls.from_scaler_config(config_from_mapping(config, environ={}))
+
+    @classmethod
+    def from_scaler_config(cls, config: Any, **overrides: Any) -> ColabDriver:
+        values = dict(
+            git_user=config.git_user,
+            git_pass=config.git_pass,
+            extra_clearml_conf=config.extra_clearml_conf,
+            api_server=config.api_server,
+            web_server=config.web_server,
+            files_server=config.files_server,
+            access_key=config.access_key,
+            secret_key=config.secret_key,
+            auth_token=config.auth_token,
+            extra_vm_bash_script=config.extra_vm_bash_script,
+            docker_image=config.docker_image,
+            tags=config.tags,
+            session=None,
+            worker_api_server=config.worker_api_server,
+            worker_web_server=config.worker_web_server,
+            worker_files_server=config.worker_files_server,
+            colab_bin=config.colab_bin,
+            auth_mode=config.auth_mode,
+            session_prefix=config.session_prefix,
+            workers_prefix=config.workers_prefix,
+            resource_name=config.resource_name,
+            tier_fallback=list(config.tier_fallback),
+            high_mem_tiers=list(config.high_mem_tiers),
+            max_account_l4=config.max_account_l4,
+            queues=list(config.queues),
+            bootstrap_exec_timeout=config.bootstrap_exec_timeout_seconds,
+            bootstrap_os_timeout=config.bootstrap_os_timeout_seconds,
+            keepalive_tick_seconds=config.keepalive_tick_seconds,
+            keepalive_rotate_seconds=config.keepalive_rotate_seconds,
+            keepalive_exec_timeout_seconds=config.keepalive_exec_timeout_seconds,
+            keepalive_os_timeout_seconds=config.keepalive_os_timeout_seconds,
+        )
+        values.update(overrides)
+        return cls(**values)
+
+    @classmethod
+    def _from_clearml_dict(cls, config: dict) -> ColabDriver:
+        hyper = config.get("hyper_params") or {}
+        configurations = config.get("configurations") or {}
+        opts: dict[str, Any] = {
+            "git_user": hyper.get("git_user", config.get("git_user", "")),
+            "git_pass": hyper.get("git_pass", config.get("git_pass", "")),
+            "extra_clearml_conf": configurations.get(
+                "extra_clearml_conf",
+                config.get("extra_clearml_conf", ""),
+            ),
+            "extra_vm_bash_script": configurations.get(
+                "extra_vm_bash_script",
+                config.get("extra_vm_bash_script", ""),
+            ),
+            "docker_image": hyper.get(
+                "default_docker_image",
+                config.get("docker_image", ""),
+            ),
+            "tags": hyper.get("tags", config.get("tags", "")),
+            "api_server": config.get("api_server", ""),
+            "web_server": config.get("web_server", ""),
+            "files_server": config.get("files_server", ""),
+            "access_key": config.get("access_key", ""),
+            "secret_key": config.get("secret_key", ""),
+            "auth_token": config.get("auth_token", ""),
+            "session": None,
+        }
+        if not opts["api_server"]:
+            opts.update(_session_endpoints())
+        for key in (
+            "worker_api_server",
+            "worker_web_server",
+            "worker_files_server",
+            "colab_bin",
+            "auth_mode",
+            "session_prefix",
+            "workers_prefix",
+            "resource_name",
+            "tier_fallback",
+            "high_mem_tiers",
+            "max_account_l4",
+            "queues",
+        ):
+            if key in config and config[key] is not None:
+                opts[key] = config[key]
+            elif key in hyper and hyper[key] is not None:
+                opts[key] = hyper[key]
+        if "workers_prefix" in hyper and "workers_prefix" not in opts:
+            opts["workers_prefix"] = hyper["workers_prefix"]
+        return cls(**opts)
+
+
+def _session_endpoints() -> dict[str, Any]:
+    """Last-resort host lookup for stock AutoScaler configs that omit URLs."""
+    try:
+        from clearml.backend_api import Session
+        from clearml.backend_api.session.defs import ENV_AUTH_TOKEN
+    except Exception as exc:
+        logger.warning("ClearML Session import failed: %s", redact(str(exc)))
+        return {}
+    try:
+        session = Session()
+    except Exception as exc:
+        logger.warning("ClearML Session unavailable: %s", redact(str(exc)))
+        return {}
+    return {
+        "session": session,
+        "api_server": session.get_api_server_host(),
+        "web_server": session.get_app_server_host(),
+        "files_server": session.get_files_server_host(),
+        "access_key": session.access_key or "",
+        "secret_key": session.secret_key or "",
+        "auth_token": ENV_AUTH_TOKEN.get() or "",
+    }
+
+
+def _listed(sessions: list[ColabSession], instance_id: str) -> bool:
+    return any(session.name == instance_id for session in sessions)
