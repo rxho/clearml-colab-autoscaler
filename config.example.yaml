@@ -43,19 +43,53 @@ colab:
   extra_vm_bash_script: ""
 
 scaler:
+  # Three lanes, each with a high and a normal priority queue.
   queues:
-    - colab-p0
-    - colab-p1
-    - colab-p2
+    - gpu-high-p0
+    - gpu-high-p1
+    - gpu-mid-p0
+    - gpu-mid-p1
+    - gpu-low-p0
+    - gpu-low-p1
+  # Queues omitted here keep using tier_fallback.
+  queue_tier_fallback:
+    gpu-high-p0: [G4, A100, H100]
+    gpu-high-p1: [G4, A100, H100]
+    gpu-mid-p0: [L4]
+    gpu-mid-p1: [L4]
+    gpu-low-p0: [T4]
+    gpu-low-p1: [T4]
+  # Chosen after the assigned tier is known, so a T4 never watches a larger lane.
+  tier_queues:
+    G4: [gpu-high-p0, gpu-high-p1]
+    A100: [gpu-high-p0, gpu-high-p1]
+    H100: [gpu-high-p0, gpu-high-p1]
+    L4: [gpu-upgrade, gpu-mid-p0, gpu-mid-p1, gpu-low-p0, gpu-low-p1]
+    T4: [gpu-low-p0, gpu-low-p1]
+  # 0 means keep the tier warm until the age drain. Other tiers use idle_timeout_minutes.
+  tier_idle_timeout_minutes:
+    L4: 0
+    G4: 20
+    A100: 15
+    H100: 10
+    T4: 15
   # Managed Colab sessions plus booting sessions. External free workers do not count.
   max_workers: 2
   high_priority_queues:
-    - colab-p0
+    - gpu-high-p0
+    - gpu-mid-p0
+    - gpu-low-p0
   preemptible_queues:
-    - colab-p2
+    - gpu-low-p1
   preemptible_tag: preemptible
   # Off unless a task is explicitly tagged. Untagged tasks are never preempted.
   enable_preemption: false
+  # Off by default. A tagged running task can move to a larger GPU without reset.
+  enable_gpu_upgrade: false
+  upgrade_queue: gpu-upgrade
+  upgrade_tag: migratable
+  upgrade_from_tiers: [T4]
+  upgrade_to_tiers: [L4]
   preemption_wait_seconds: 120
   free_worker_grace_seconds: 60
   min_queue_wait_seconds: 15
@@ -64,7 +98,7 @@ scaler:
   spin_up_cooldown_seconds: 30
   idle_timeout_minutes: 15
   # Colab Pro+ runtimes die near 24h. Drain at 16h and stop only once idle.
-  max_worker_age_hours: 16
+  max_worker_age_hours: 18
   poll_interval_seconds: 15
   state_dir: /var/lib/clearml-colab-autoscaler
 

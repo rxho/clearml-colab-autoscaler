@@ -122,7 +122,20 @@ def _kinds(scaler: ColabPoolScaler) -> list[str]:
 def test_example_config_loads_without_secrets() -> None:
     config = load_config(ROOT / "config.example.yaml", environ={})
     assert config.session_prefix == "cml-colab-"
-    assert config.queues == ["colab-p0", "colab-p1", "colab-p2"]
+    assert config.queues[0] == "gpu-high-p0"
+    assert config.queue_tier_fallback["gpu-low-p0"] == ["T4"]
+    assert config.tier_queues["L4"][0] == "gpu-upgrade"
+    assert config.tier_idle_timeout_minutes == {
+        "L4": 0,
+        "G4": 20,
+        "A100": 15,
+        "H100": 10,
+        "T4": 15,
+    }
+    assert config.high_priority_queues == ["gpu-high-p0", "gpu-mid-p0", "gpu-low-p0"]
+    assert config.preemptible_queues == ["gpu-low-p1"]
+    assert config.max_worker_age_hours == 18
+    assert config.enable_gpu_upgrade is False
     assert config.secret_key == ""
     assert config.max_account_l4 == 2
 
@@ -481,7 +494,7 @@ def test_dry_run_once_has_no_side_effects(
     clock = Clock()
     api = MagicMock()
     api.workers.get_all.return_value = []
-    api.queues.get_all.return_value = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    api.queues.get_all.return_value = [_queue("gpu-high-p0", [_entry(clock, "task-1", 30)])]
     fake_cli = MagicMock()
     fake_cli.list_sessions.return_value = []
     monkeypatch.setattr("clearml_colab_autoscaler.cli.make_api_client", lambda config: api)
@@ -626,6 +639,356 @@ def test_preemption_maps_queue_id_to_name(tmp_path: Path) -> None:
     )
     scaler.tick()
     api.tasks.enqueue.assert_called_once_with(task="low-task", queue_name="colab-p2")
+
+
+def test_queue_supply_does_not_mix_unrelated_tiers(tmp_path: Path) -> None:
+    clock = Clock()
+    high_name = "cml-colab-g4-high01"
+    high = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:G4:{high_name}",
+        queues=[NS(name="gpu-high-p0"), NS(name="gpu-high-p1")],
+    )
+    api_queues = [
+        _queue("gpu-high-p0"),
+        _queue("gpu-low-p0", [_entry(clock, "low-task", 30)]),
+    ]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(high_name, "G4")],
+        workers=[high],
+        queues=api_queues,
+    )
+    scaler.config.queues = ["gpu-high-p0", "gpu-low-p0"]
+    scaler.config.queue_tier_fallback = {"gpu-low-p0": ["T4"]}
+    scaler.tick()
+    cli.create_session.assert_called_once()
+    assert cli.create_session.call_args.args[1] == "T4"
+
+
+def test_unrelated_pending_does_not_keep_an_idle_lane(tmp_path: Path) -> None:
+    clock = Clock()
+    high_name = "cml-colab-g4-high01"
+    high = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:G4:{high_name}",
+        queues=[NS(name="gpu-high-p0")],
+    )
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(high_name, "G4")],
+        workers=[high],
+        queues=[_queue("gpu-high-p0"), _queue("gpu-low-p1", [_entry(clock, "low-task", 5)])],
+    )
+    scaler.config.queues = ["gpu-high-p0", "gpu-low-p1"]
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    clock.advance(15 * 60 + 1)
+    high.last_report_time = _aware(clock, 5)
+    scaler.tick()
+    cli.stop_session.assert_called()
+    assert cli.stop_session.call_args.args[0] == high_name
+
+
+def test_zero_idle_timeout_keeps_tier_warm_until_age_drain(tmp_path: Path) -> None:
+    clock = Clock()
+    worker = _worker(clock)
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session()],
+        workers=[worker],
+        queues=[_queue("colab-p0"), _queue("colab-p1"), _queue("colab-p2")],
+        tier_idle_timeout_minutes={"L4": 0},
+    )
+    scaler.tick()
+    clock.advance(20 * 60)
+    worker.last_report_time = _aware(clock, 5)
+    scaler.tick()
+    cli.stop_session.assert_not_called()
+    scaler.state.sessions[SESSION]["created_at"] = clock.t - (16 * 3600 + 5)
+    scaler.tick()
+    cli.stop_session.assert_called()
+
+
+def test_gpu_upgrade_dry_run_has_no_side_effects(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4")],
+        workers=[worker],
+        queues=[_queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.dry_run = True
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+    api.tasks.get_by_id.return_value = NS(id="old-task", tags=["migratable"], status="in_progress")
+    scaler.tick()
+    assert "WOULD_UPGRADE" in _kinds(scaler)
+    cli.create_session.assert_not_called()
+    api.tasks.stop.assert_not_called()
+    api.tasks.clone.assert_not_called()
+    api.tasks.reset.assert_not_called()
+
+
+def test_gpu_upgrade_reuses_idle_target_and_clones_without_reset(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    target = "cml-colab-l4-dst001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    target_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{target}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    status = {"old": "in_progress", "new": "queued"}
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4"), _session(target, "L4")],
+        workers=[source_worker, target_worker],
+        queues=[_queue("gpu-upgrade"), _queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+
+    def get_by_id(task: str) -> NS:
+        if task == "new-task":
+            return NS(id=task, tags=["migratable"], status=status["new"])
+        return NS(id=task, tags=["migratable"], status=status["old"])
+
+    api.tasks.get_by_id.side_effect = get_by_id
+    api.tasks.clone.return_value = NS(id="new-task")
+    scaler.tick()
+    api.tasks.stop.assert_called_once_with(task="old-task", status_reason="Upgrading GPU tier")
+    api.tasks.clone.assert_not_called()
+    cli.create_session.assert_not_called()
+
+    status["old"] = "stopped"
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+    api.tasks.reset.assert_not_called()
+
+    status["new"] = "in_progress"
+    source_worker.task = None
+    target_worker.task = NS(id="new-task")
+    listed = [_session(source, "T4"), _session(target, "L4")]
+
+    def list_sessions() -> list[ColabSession]:
+        if cli.stop_session.called:
+            return []
+        return listed
+
+    cli.list_sessions.side_effect = list_sessions
+    scaler.tick()
+    cli.stop_session.assert_called()
+    assert cli.stop_session.call_args.args[0] == source
+    assert source not in scaler.state.migrations
+
+
+def test_completed_source_task_is_not_cloned(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    target = "cml-colab-l4-dst001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    target_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{target}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4"), _session(target, "L4")],
+        workers=[source_worker, target_worker],
+        queues=[_queue("gpu-upgrade")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+    status = {"value": "in_progress"}
+    api.tasks.get_by_id.side_effect = lambda task: NS(
+        id=task,
+        tags=["migratable"],
+        status=status["value"],
+    )
+    scaler.tick()
+    api.tasks.stop.assert_called_once()
+    status["value"] = "completed"
+    scaler.tick()
+    api.tasks.clone.assert_not_called()
+    assert source not in scaler.state.migrations
+
+
+def test_external_worker_upgrade_reaches_cutover(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    external = _worker(
+        clock,
+        worker_id="external-gpu-1:gpu0",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    status = {"old": "in_progress", "new": "queued"}
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4")],
+        workers=[source_worker, external],
+        queues=[_queue("gpu-upgrade"), _queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+
+    def get_by_id(task: str) -> NS:
+        current = status["new"] if task == "new-task" else status["old"]
+        return NS(id=task, tags=["migratable"], status=current)
+
+    api.tasks.get_by_id.side_effect = get_by_id
+    api.tasks.clone.return_value = NS(id="new-task")
+    scaler.tick()
+    assert "UPGRADE_REUSE" in _kinds(scaler)
+    cli.create_session.assert_not_called()
+
+    status["old"] = "stopped"
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+
+    status["new"] = "in_progress"
+    source_worker.task = None
+    external.task = NS(id="new-task")
+    listed = [_session(source, "T4")]
+
+    def list_sessions() -> list[ColabSession]:
+        if cli.stop_session.called:
+            return []
+        return listed
+
+    cli.list_sessions.side_effect = list_sessions
+    scaler.tick()
+    assert "UPGRADE_CUTOVER" in _kinds(scaler)
+    cli.stop_session.assert_called()
+    assert cli.stop_session.call_args.args[0] == source
+    assert source not in scaler.state.migrations
+
+
+def test_cutover_ends_when_source_session_already_disappeared(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    external = _worker(clock, worker_id="external-gpu-1:gpu0", task=NS(id="new-task"))
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[external],
+        queues=[_queue("gpu-upgrade")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.migrations[source] = {
+        "state": "VERIFYING_TARGET",
+        "source_session": source,
+        "old_task_id": "old-task",
+        "target_session": "external-gpu-1:gpu0",
+        "new_task_id": "new-task",
+        "started_at": clock.t,
+        "verify_started_at": clock.t,
+    }
+    api.tasks.get_by_id.return_value = NS(id="new-task", status="in_progress", tags=["migratable"])
+    scaler.tick()
+    assert "UPGRADE_CUTOVER" in _kinds(scaler)
+    cli.stop_session.assert_not_called()
+    assert source not in scaler.state.migrations
+
+
+def test_draining_worker_is_not_reused_and_upgrade_queue_is_prepended(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    draining = "cml-colab-l4-old001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    draining_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{draining}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    seen: dict[str, object] = {}
+
+    def spin_up(resource: dict, worker_prefix: str, queue_name: str, task_id: str) -> str:
+        seen["resource"] = resource
+        return "cml-colab-l4-new001"
+
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4"), _session(draining, "L4")],
+        workers=[source_worker, draining_worker],
+        queues=[_queue("gpu-upgrade")],
+        enable_gpu_upgrade=True,
+        max_workers=2,
+    )
+    scaler.state.sessions[draining] = {"draining": True, "tier": "L4"}
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+    api.tasks.get_by_id.return_value = NS(id="old-task", tags=["migratable"], status="in_progress")
+    scaler.config.tier_queues = {"L4": ["gpu-mid-p0"]}
+    scaler.driver.spin_up_worker = spin_up  # type: ignore[method-assign]
+    scaler.tick()
+    resource = seen["resource"]
+    assert isinstance(resource, dict)
+    assert resource["tier_queues"]["L4"][0] == "gpu-upgrade"
+    assert "gpu-mid-p0" in resource["tier_queues"]["L4"]
+    assert resource["resource_name"] == "gpu"
+    api.tasks.stop.assert_not_called()
+
+
+def test_failed_upgrade_probe_leaves_the_source_running(tmp_path: Path) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4")],
+        workers=[worker],
+        queues=[_queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+    api.tasks.get_by_id.return_value = NS(id="old-task", tags=["migratable"], status="in_progress")
+    cli.create_session.side_effect = RuntimeError("HTTP 503")
+    scaler.tick()
+    api.tasks.stop.assert_not_called()
+    api.tasks.clone.assert_not_called()
+    assert source not in scaler.state.migrations
+
+
+def test_negative_tier_idle_timeout_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "bad.yaml"
+    path.write_text("scaler:\n  tier_idle_timeout_minutes:\n    L4: -1\n", encoding="utf-8")
+    with pytest.raises(Exception, match="tier_idle_timeout_minutes"):
+        load_config(path, environ={})
 
 
 def test_sigterm_does_not_request_session_stop() -> None:

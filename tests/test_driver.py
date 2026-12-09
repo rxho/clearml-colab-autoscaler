@@ -369,3 +369,38 @@ def test_spin_down_logs_if_still_listed(caplog: pytest.LogCaptureFixture) -> Non
     driver.spin_down_worker("cml-colab-l4-abc123")
     assert driver.cli.stop_session.call_count == 2
     assert "still listed after stop retry" in caplog.text
+
+
+def test_daemon_queues_follow_the_assigned_tier_not_the_request() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        if tier == "L4":
+            raise ColabAllocationError("HTTP 503")
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    scripts = _capture_exec(cli)
+    driver.spin_up_worker(
+        {
+            "tier_fallback": ["L4", "T4"],
+            "tier_queues": {
+                "L4": ["gpu-mid-p0", "gpu-upgrade"],
+                "T4": ["gpu-low-p0", "gpu-low-p1"],
+            },
+            "queues": ["gpu-mid-p0", "gpu-high-p0"],
+        },
+        "cml-colab",
+        "gpu-mid-p0",
+        "",
+    )
+    assert attempted == ["L4", "T4"]
+    script = scripts[0]
+    assert "--queue gpu-low-p0 gpu-low-p1" in script
+    assert "gpu-mid" not in script
+    assert "gpu-upgrade" not in script
+    assert "gpu-high" not in script

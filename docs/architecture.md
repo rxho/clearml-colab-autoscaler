@@ -171,6 +171,8 @@ The Docker host must not install Python, `uv`, or `google-colab-cli`, and must n
 
 There is no source mount, no uv cache, and no startup install script. The scaler still talks to LAN `http://apiserver:8008` while Colab VMs receive the public `worker_*` HTTPS URLs. `restart: unless-stopped` and `stop_grace_period: 30s` keep signal handling intact. Pull `ghcr.io/rxho/clearml-colab-autoscaler:latest` directly; no registry login is required for the public image.
 
+Queue demand is matched only against idle or booting workers that listen to that queue. `tier_queues` is resolved after `colab new` returns the assigned tier, so a fallback T4 cannot watch a larger lane. A tier idle timeout of `0` keeps that GPU warm until `max_worker_age_hours`. GPU upgrade is off unless `enable_gpu_upgrade` is set. It acquires the target runtime first, stops the source with `Upgrading GPU tier`, clones the task, and enqueues the clone on `upgrade_queue`. A completed source task is not cloned. Training code can use `MigrationHelper` to honor the stop signal and publish `latest_checkpoint` for the parent chain.
+
 ## 5. Verification
 
 Contributors can check the project locally. Tests mock `colab` and the ClearML API, so they do not create or stop a live runtime.

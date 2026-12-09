@@ -46,7 +46,10 @@ class ScalerState:
         self.path = path
         self.sessions: dict[str, dict[str, Any]] = {}
         self.booting: dict[str, dict[str, Any]] = {}
+        self.migrations: dict[str, dict[str, Any]] = {}
+        self.task_observations: dict[str, dict[str, Any]] = {}
         self.last_spin_attempt_at: float | None = None
+        self.last_upgrade_probe_at: float | None = None
         self.consecutive_alloc_failures: int = 0
 
     def load(self) -> None:
@@ -67,14 +70,20 @@ class ScalerState:
             return
         self.sessions = dict(raw.get("sessions") or {})
         self.booting = dict(raw.get("booting") or {})
+        self.migrations = dict(raw.get("migrations") or {})
+        self.task_observations = dict(raw.get("task_observations") or {})
         self.last_spin_attempt_at = raw.get("last_spin_attempt_at")
+        self.last_upgrade_probe_at = raw.get("last_upgrade_probe_at")
         self.consecutive_alloc_failures = int(raw.get("consecutive_alloc_failures") or 0)
 
     def save(self) -> None:
         payload = {
             "sessions": self.sessions,
             "booting": self.booting,
+            "migrations": self.migrations,
+            "task_observations": self.task_observations,
             "last_spin_attempt_at": self.last_spin_attempt_at,
+            "last_upgrade_probe_at": self.last_upgrade_probe_at,
             "consecutive_alloc_failures": self.consecutive_alloc_failures,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,6 +167,7 @@ class ColabPoolScaler:
 
         actions.extend(self._recover_orphans(sessions, managed, now, planned_down))
         actions.extend(self._forget_missing(sessions))
+        actions.extend(self._reconcile_upgrades(sessions, managed, external, now, planned_down))
         actions.extend(self._scale_down(sessions, managed, queues, now, planned_down))
         eligible, demand_actions = self._eligible_tasks(queues, external, now)
         actions.extend(demand_actions)
@@ -313,8 +323,12 @@ class ColabPoolScaler:
             if worker is None:
                 continue
             record = self.state.sessions.setdefault(name, {})
-            if _task_id(worker) is not None:
+            task_id = _task_id(worker)
+            if task_id is not None:
                 record["idle_since"] = None
+                self._observe_task(name, task_id, now)
+                continue
+            if name in self._migration_owned_sessions():
                 continue
             if record.get("draining"):
                 actions.append(
@@ -327,33 +341,39 @@ class ColabPoolScaler:
                     )
                 )
                 continue
+            if self._keep_warm(name):
+                continue
             if record.get("idle_since") is None:
                 record["idle_since"] = now
-            idle_candidates.append((float(record["idle_since"]), name))
+            idle_candidates.append((float(record["idle_since"]), name, worker))
 
-        pending = self._pending_count(queues)
-        still_idle = [item for item in idle_candidates if item[1] not in planned_down]
-        excess = max(0, len(still_idle) - pending)
-        if excess == 0:
-            return actions
-        still_idle.sort()
-        stopped = 0
-        timeout = self.config.idle_timeout_minutes * 60
-        for idle_since, name in still_idle:
-            if stopped >= excess:
-                break
-            if now - idle_since < timeout:
+        groups: dict[tuple[str, ...], list[tuple[float, str]]] = {}
+        for idle_since, name, worker in idle_candidates:
+            if name in planned_down:
                 continue
-            actions.append(
-                self._stop(
-                    name,
-                    "SPIN_DOWN",
-                    "WOULD_SPIN_DOWN",
-                    "idle timeout elapsed and idle workers exceed pending tasks",
-                    planned_down,
+            listened = tuple(self._listened_queues(worker))
+            groups.setdefault(listened, []).append((idle_since, name))
+        for listened, members in groups.items():
+            pending = self._pending_in_queues(queues, set(listened))
+            excess = max(0, len(members) - pending)
+            members.sort()
+            released = 0
+            for idle_since, name in members:
+                if released >= excess:
+                    break
+                timeout = self._idle_timeout_seconds(name)
+                if timeout <= 0 or now - idle_since < timeout:
+                    continue
+                actions.append(
+                    self._stop(
+                        name,
+                        "SPIN_DOWN",
+                        "WOULD_SPIN_DOWN",
+                        "idle timeout elapsed and idle workers exceed pending tasks",
+                        planned_down,
+                    )
                 )
-            )
-            stopped += 1
+                released += 1
         return actions
 
     def _eligible_tasks(
@@ -428,15 +448,23 @@ class ColabPoolScaler:
             return []
         booting = self._booting_names(sessions, managed, now, planned_down)
         idle_managed = self._idle_managed(managed, planned_down)
-        supply = len(booting) + len(idle_managed)
-        needed = max(0, len(eligible) - supply)
         occupied = self._occupied(sessions, booting, planned_down)
         slots = self.config.max_workers - len(occupied)
+        by_queue: dict[str, list[tuple[str, str, float]]] = {}
+        for item in eligible:
+            by_queue.setdefault(item[0], []).append(item)
         actions: list[ScalerAction] = []
-        if needed > 0 and slots > 0:
-            actions.extend(self._maybe_spin_up(eligible, now))
-            return actions
-        if needed > 0 and slots <= 0:
+        unmet: list[str] = []
+        for queue_name, items in by_queue.items():
+            idle_cover = sum(1 for worker in idle_managed if self._listens_to(worker, queue_name))
+            boot_cover = sum(1 for name in booting if self._booting_listens(name, queue_name))
+            if len(items) - idle_cover - boot_cover <= 0:
+                continue
+            unmet.append(queue_name)
+            if slots > 0:
+                actions.extend(self._maybe_spin_up(items, now))
+                return actions
+        if unmet and slots <= 0:
             actions.extend(self._maybe_preempt(managed, external, queues, now, planned_down))
         return actions
 
@@ -462,8 +490,10 @@ class ColabPoolScaler:
         if self.dry_run:
             return [ScalerAction("WOULD_SPIN_UP", queue=queue_name, detail=detail)]
         self.state.last_spin_attempt_at = now
+        tiers = self.config.queue_tier_fallback.get(queue_name, self.config.tier_fallback)
         resource = {
-            "tier_fallback": list(self.config.tier_fallback),
+            "tier_fallback": list(tiers),
+            "tier_queues": dict(self.config.tier_queues),
             "queues": list(self.config.queues),
             "resource_name": self.config.resource_name,
             "high_mem_tiers": list(self.config.high_mem_tiers),
@@ -473,7 +503,7 @@ class ColabPoolScaler:
             session_name = self.driver.spin_up_worker(
                 resource=resource,
                 worker_prefix=self.config.workers_prefix,
-                queue_name=self.config.queues[0],
+                queue_name=queue_name,
                 task_id="",
             )
         except ColabTransientError as exc:
@@ -606,7 +636,12 @@ class ColabPoolScaler:
         self.state.consecutive_alloc_failures = 0
         self.state.last_spin_attempt_at = now
         metadata = self.driver.last_metadata or {}
-        self.state.booting[session_name] = {"started_at": now}
+        queues = list(metadata.get("queues") or self.config.queues)
+        self.state.booting[session_name] = {
+            "started_at": now,
+            "queues": queues,
+            "tier": metadata.get("tier", ""),
+        }
         record = self.state.sessions.setdefault(
             session_name,
             {
@@ -621,6 +656,7 @@ class ColabPoolScaler:
         record["created_at"] = now
         record["first_seen_at"] = record.get("first_seen_at") or now
         record["tier"] = metadata.get("tier", record.get("tier", ""))
+        record["queues"] = list(metadata.get("queues") or record.get("queues") or [])
         record["worker_id"] = metadata.get("worker_id", "")
         record["draining"] = False
 
@@ -700,7 +736,8 @@ class ColabPoolScaler:
     ) -> bool:
         # Managed Colab workers are launched with every configured queue, so an
         # idle one can claim a high-priority task without preemption.
-        if self._idle_managed(managed, planned_down):
+        idle = self._idle_managed(managed, planned_down)
+        if any(self._listens_to(worker, queue_name) for worker in idle):
             return True
         return any(
             _task_id(worker) is None and _watches(worker, queue_name) for worker in external
@@ -771,15 +808,482 @@ class ColabPoolScaler:
             len(actions),
         )
 
+    def _reconcile_upgrades(
+        self,
+        sessions: list[ColabSession],
+        managed: list[Any],
+        external: list[Any],
+        now: float,
+        planned_down: set[str],
+    ) -> list[ScalerAction]:
+        if not self.config.enable_gpu_upgrade:
+            return []
+        actions: list[ScalerAction] = []
+        for key in list(self.state.migrations):
+            actions.extend(
+                self._advance_migration(key, sessions, managed, external, now, planned_down)
+            )
+        if self.state.migrations:
+            return actions
+        candidate = self._upgrade_candidate(managed, now)
+        if candidate is None:
+            return actions
+        session_name, task_id = candidate
+        if self.dry_run:
+            return [
+                ScalerAction(
+                    "WOULD_UPGRADE",
+                    session_name=session_name,
+                    task_id=task_id,
+                    detail=f"would move {task_id} via {self.config.upgrade_queue}",
+                )
+            ]
+        reused = self._reusable_upgrade_target(managed, external)
+        if reused:
+            self._start_source_stop(session_name, task_id, reused, now, acquired=False)
+            actions.append(
+                ScalerAction(
+                    "UPGRADE_REUSE",
+                    session_name=session_name,
+                    task_id=task_id,
+                    detail=f"reusing idle target {reused}",
+                )
+            )
+            return actions
+        probe_allowed = self._upgrade_probe_allowed(now)
+        capacity_allows = self._upgrade_capacity_allows_probe(sessions, now)
+        if not probe_allowed or not capacity_allows:
+            return actions
+        self.state.last_upgrade_probe_at = now
+        target = self._probe_upgrade_target(now)
+        if not target:
+            return [
+                ScalerAction(
+                    "UPGRADE_PROBE_SKIPPED",
+                    session_name=session_name,
+                    task_id=task_id,
+                    detail="target tier unavailable; source left running",
+                )
+            ]
+        self.state.migrations[session_name] = {
+            "state": "WAITING_TARGET_ONLINE",
+            "source_session": session_name,
+            "old_task_id": task_id,
+            "target_session": target,
+            "new_task_id": None,
+            "started_at": now,
+            "stop_requested_at": None,
+        }
+        return [
+            ScalerAction(
+                "UPGRADE_ACQUIRED",
+                session_name=target,
+                task_id=task_id,
+                detail=f"acquired upgrade target for {session_name}",
+            )
+        ]
+
+    def _upgrade_candidate(self, managed: list[Any], now: float) -> tuple[str, str] | None:
+        for worker in managed:
+            session_name = self._session_of(worker)
+            if not session_name or session_name in self.state.migrations:
+                continue
+            if self._session_tier(session_name) not in self.config.upgrade_from_tiers:
+                continue
+            task_id = _task_id(worker)
+            if not task_id:
+                continue
+            self._observe_task(session_name, task_id, now)
+            if self.config.upgrade_tag not in self._task_tags(task_id):
+                continue
+            if self._task_status(task_id) in {"completed", "stopped", "failed", "aborted"}:
+                continue
+            runtime = self._task_runtime(session_name, _get(worker, "task"), now)
+            if runtime < self.config.upgrade_min_runtime_seconds:
+                continue
+            return session_name, task_id
+        return None
+
+    def _reusable_upgrade_target(self, managed: list[Any], external: list[Any]) -> str | None:
+        for worker in managed:
+            if _task_id(worker) is not None:
+                continue
+            session_name = self._session_of(worker)
+            if self._session_tier(session_name) in self.config.upgrade_from_tiers:
+                continue
+            if (self.state.sessions.get(session_name) or {}).get("draining"):
+                continue
+            if self._listens_to(worker, self.config.upgrade_queue):
+                return session_name
+        for worker in external:
+            if _task_id(worker) is None and _watches(worker, self.config.upgrade_queue):
+                return str(_get(worker, "id") or "")
+        return None
+
+    def _upgrade_probe_allowed(self, now: float) -> bool:
+        if self._cooldown_remaining(now) > 0:
+            return False
+        last = self.state.last_upgrade_probe_at
+        if last is None:
+            return True
+        return now - float(last) >= self.config.upgrade_probe_interval_seconds
+
+    def _probe_upgrade_target(self, now: float) -> str | None:
+        resource = {
+            "tier_fallback": list(self.config.upgrade_to_tiers),
+            "tier_queues": self._upgrade_tier_queues(),
+            "queues": [self.config.upgrade_queue],
+            "resource_name": self.config.resource_name,
+            "high_mem_tiers": list(self.config.high_mem_tiers),
+            "max_account_l4": self.config.max_account_l4,
+        }
+        try:
+            session_name = self.driver.spin_up_worker(
+                resource=resource,
+                worker_prefix=self.config.workers_prefix,
+                queue_name=self.config.upgrade_queue,
+                task_id="",
+            )
+        except Exception as exc:
+            self.logger.info("upgrade probe skipped: %s", redact(str(exc)))
+            return None
+        if session_name:
+            self._note_success(now, session_name)
+        return session_name
+
+    def _start_source_stop(
+        self,
+        source: str,
+        task_id: str,
+        target: str,
+        now: float,
+        *,
+        acquired: bool,
+    ) -> None:
+        record = self.state.sessions.setdefault(source, {})
+        record["draining"] = True
+        self.state.migrations[source] = {
+            "state": "STOPPING_SOURCE",
+            "source_session": source,
+            "old_task_id": task_id,
+            "target_session": target,
+            "new_task_id": None,
+            "started_at": now,
+            "stop_requested_at": now,
+            "reused_target": not acquired,
+        }
+        self.api_client.tasks.stop(task=task_id, status_reason="Upgrading GPU tier")
+
+    def _advance_migration(
+        self,
+        key: str,
+        sessions: list[ColabSession],
+        managed: list[Any],
+        external: list[Any],
+        now: float,
+        planned_down: set[str],
+    ) -> list[ScalerAction]:
+        record = self.state.migrations.get(key)
+        if not record:
+            return []
+        state = record.get("state")
+        if state == "WAITING_TARGET_ONLINE":
+            return self._wait_for_upgrade_target(key, record, managed, now)
+        if state == "STOPPING_SOURCE":
+            return self._poll_source_stop(key, record, now)
+        if state == "CLONED_ENQUEUED":
+            return self._clone_and_enqueue(key, record)
+        if state == "VERIFYING_TARGET":
+            return self._verify_upgrade_cutover(
+                key,
+                record,
+                sessions,
+                managed,
+                external,
+                now,
+                planned_down,
+            )
+        return []
+
+    def _wait_for_upgrade_target(
+        self,
+        key: str,
+        record: dict[str, Any],
+        managed: list[Any],
+        now: float,
+    ) -> list[ScalerAction]:
+        target = str(record.get("target_session") or "")
+        online = {self._session_of(worker): worker for worker in managed}
+        worker = online.get(target)
+        if worker is not None and _task_id(worker) is None:
+            self._start_source_stop(
+                str(record["source_session"]),
+                str(record["old_task_id"]),
+                target,
+                now,
+                acquired=True,
+            )
+            return [
+                ScalerAction(
+                    "UPGRADE_TARGET_READY",
+                    session_name=target,
+                    task_id=record.get("old_task_id"),
+                )
+            ]
+        if now - float(record.get("started_at") or now) > self.config.boot_grace_seconds:
+            self._abandon_migration(key, "upgrade target did not come online")
+            return [
+                ScalerAction(
+                    "UPGRADE_ABORTED",
+                    session_name=target,
+                    detail="target boot timed out",
+                )
+            ]
+        return []
+
+    def _poll_source_stop(self, key: str, record: dict[str, Any], now: float) -> list[ScalerAction]:
+        task_id = str(record["old_task_id"])
+        status = self._task_status(task_id)
+        if status == "completed":
+            self._abandon_migration(key, "source task completed; not cloning")
+            return [
+                ScalerAction(
+                    "UPGRADE_CANCELLED",
+                    task_id=task_id,
+                    detail="source task completed",
+                )
+            ]
+        if status == "stopped":
+            record["state"] = "CLONED_ENQUEUED"
+            return self._clone_and_enqueue(key, record)
+        requested = float(record.get("stop_requested_at") or now)
+        if now - requested > self.config.upgrade_stop_grace_seconds:
+            self._abandon_migration(key, "source task did not stop before grace")
+            return [ScalerAction("UPGRADE_ABORTED", task_id=task_id, detail="stop grace elapsed")]
+        return []
+
+    def _clone_and_enqueue(self, key: str, record: dict[str, Any]) -> list[ScalerAction]:
+        old_task = str(record["old_task_id"])
+        cloned = self.api_client.tasks.clone(task=old_task, new_task_parent=old_task)
+        new_task = _clone_task_id(cloned)
+        self.api_client.tasks.enqueue(task=new_task, queue_name=self.config.upgrade_queue)
+        record["new_task_id"] = new_task
+        record["state"] = "VERIFYING_TARGET"
+        record["verify_started_at"] = self._clock()
+        return [
+            ScalerAction(
+                "UPGRADE_ENQUEUED",
+                task_id=new_task,
+                queue=self.config.upgrade_queue,
+                detail=f"cloned {old_task} without reset",
+            )
+        ]
+
+    def _verify_upgrade_cutover(
+        self,
+        key: str,
+        record: dict[str, Any],
+        sessions: list[ColabSession],
+        managed: list[Any],
+        external: list[Any],
+        now: float,
+        planned_down: set[str],
+    ) -> list[ScalerAction]:
+        new_task = str(record.get("new_task_id") or "")
+        status = self._task_status(new_task)
+        if status in {"failed", "aborted"}:
+            self._abandon_migration(key, f"upgraded task entered {status}")
+            return [ScalerAction("UPGRADE_ABORTED", task_id=new_task, detail=status)]
+        started = float(record.get("verify_started_at") or record.get("started_at") or now)
+        source = str(record["source_session"])
+        listed = {session.name for session in sessions}
+        target_ok = self._upgrade_target_running(managed, external, new_task, status)
+        if target_ok and source not in listed:
+            self.state.migrations.pop(key, None)
+            return [
+                ScalerAction(
+                    "UPGRADE_CUTOVER",
+                    session_name=source,
+                    task_id=new_task,
+                    detail="source session already gone",
+                )
+            ]
+        if target_ok and self._source_is_idle(managed, source):
+            try:
+                action = self._stop(
+                    source,
+                    "UPGRADE_CUTOVER",
+                    "WOULD_SPIN_DOWN",
+                    "upgrade cutover",
+                    planned_down,
+                )
+            except Exception as exc:
+                self.logger.error("upgrade cutover stop failed: %s", redact(str(exc)))
+                return [
+                    ScalerAction(
+                        "SPIN_DOWN_FAILED",
+                        session_name=source,
+                        task_id=new_task,
+                        detail=redact(str(exc)),
+                    )
+                ]
+            if action.kind == "SPIN_DOWN_UNVERIFIED":
+                return [action]
+            self.state.migrations.pop(key, None)
+            return [ScalerAction("UPGRADE_CUTOVER", session_name=source, task_id=new_task)]
+        if not target_ok and now - started > self.config.upgrade_verify_seconds:
+            self._abandon_migration(key, "upgraded task did not start on the target tier")
+            return [ScalerAction("UPGRADE_ABORTED", task_id=new_task, detail="verify timeout")]
+        return []
+
+    def _abandon_migration(self, key: str, reason: str) -> None:
+        record = self.state.migrations.pop(key, None) or {}
+        source = str(record.get("source_session") or key)
+        session = self.state.sessions.get(source)
+        age_limit = self.config.max_worker_age_hours * 3600
+        if session is not None and self._age(source, self._clock()) < age_limit:
+            session["draining"] = False
+        self.logger.warning("upgrade abandoned for %s: %s", source, reason)
+
+    def _source_is_idle(self, managed: list[Any], session_name: str) -> bool:
+        for worker in managed:
+            if self._session_of(worker) == session_name:
+                return _task_id(worker) is None
+        return False
+
+    def _upgrade_capacity_allows_probe(self, sessions: list[ColabSession], now: float) -> bool:
+        prefix = self.config.session_prefix
+        listed = {session.name for session in sessions if session.name.startswith(prefix)}
+        booting = {
+            name
+            for name, info in self.state.booting.items()
+            if now - float(info.get("started_at", now)) <= self.config.boot_grace_seconds
+        }
+        return len(listed | booting) <= self.config.max_workers
+
+    def _upgrade_tier_queues(self) -> dict[str, list[str]]:
+        upgrade_queue = self.config.upgrade_queue
+        mapping: dict[str, list[str]] = {}
+        for tier in self.config.upgrade_to_tiers:
+            configured = list(self.config.tier_queues.get(tier) or [])
+            queues = [upgrade_queue]
+            queues.extend(name for name in configured if name != upgrade_queue)
+            mapping[tier] = queues
+        return mapping
+
+    def _upgrade_target_running(
+        self,
+        managed: list[Any],
+        external: list[Any],
+        task_id: str,
+        status: str,
+    ) -> bool:
+        if status != "in_progress":
+            return False
+        for worker in external:
+            if _task_id(worker) == task_id:
+                return True
+        for worker in managed:
+            if _task_id(worker) != task_id:
+                continue
+            tier = self._session_tier(self._session_of(worker))
+            if tier not in self.config.upgrade_from_tiers:
+                return True
+        return False
+
+    def _worker_running(self, managed: list[Any], task_id: str) -> Any:
+        for worker in managed:
+            if _task_id(worker) == task_id:
+                return worker
+        return None
+
+    def _task_status(self, task_id: str) -> str:
+        try:
+            response = self.api_client.tasks.get_by_id(task=task_id)
+        except TypeError:
+            response = self.api_client.tasks.get_by_id(task_id)
+        task = response
+        inner = _get(response, "task")
+        if inner is not None and not isinstance(inner, str):
+            task = inner
+        return str(_get(task, "status") or "").lower()
+
     def _clear_booting(self, managed: list[Any]) -> None:
         for worker in managed:
             self.state.booting.pop(self._session_of(worker), None)
 
     def _pending_count(self, queues: dict[str, Any]) -> int:
+        return self._pending_in_queues(queues, set(queues))
+
+    def _pending_in_queues(self, queues: dict[str, Any], names: set[str]) -> int:
         total = 0
-        for queue in queues.values():
+        for name, queue in queues.items():
+            if name not in names:
+                continue
             total += sum(1 for entry in self._entries(queue) if _entry_task_id(entry))
         return total
+
+    def _listened_queues(self, worker: Any) -> list[str]:
+        reported = sorted(_queue_names(worker))
+        if reported:
+            return reported
+        session_name = self._session_of(worker)
+        stored = (self.state.sessions.get(session_name) or {}).get("queues") or []
+        if stored:
+            return [str(queue) for queue in stored]
+        return list(self.config.queues)
+
+    def _listens_to(self, worker: Any, queue_name: str) -> bool:
+        return queue_name in self._listened_queues(worker)
+
+    def _booting_listens(self, session_name: str, queue_name: str) -> bool:
+        info = self.state.booting.get(session_name) or {}
+        session = self.state.sessions.get(session_name) or {}
+        stored = info.get("queues") or session.get("queues") or []
+        if stored:
+            return queue_name in stored
+        return queue_name in self.config.queues
+
+    def _session_tier(self, session_name: str) -> str:
+        record = self.state.sessions.get(session_name) or {}
+        return str(record.get("tier") or "").upper()
+
+    def _idle_timeout_seconds(self, session_name: str) -> float:
+        tier = self._session_tier(session_name)
+        minutes = self.config.tier_idle_timeout_minutes.get(tier, self.config.idle_timeout_minutes)
+        return float(minutes) * 60.0
+
+    def _keep_warm(self, session_name: str) -> bool:
+        tier = self._session_tier(session_name)
+        if tier not in self.config.tier_idle_timeout_minutes:
+            return False
+        return self.config.tier_idle_timeout_minutes[tier] <= 0
+
+    def _observe_task(self, session_name: str, task_id: str, now: float) -> None:
+        observed = self.state.task_observations.setdefault(session_name, {})
+        if observed.get("task_id") != task_id:
+            observed["task_id"] = task_id
+            observed["task_started_at"] = now
+
+    def _task_runtime(self, session_name: str, task: Any, now: float) -> float:
+        observed = (self.state.task_observations.get(session_name) or {}).get("task_started_at")
+        reported = as_timestamp(_get(task, "started"))
+        starts = [float(value) for value in (observed, reported) if value is not None]
+        if not starts:
+            return 0.0
+        return max(0.0, now - max(starts))
+
+    def _migration_owned_sessions(self) -> set[str]:
+        owned: set[str] = set()
+        active = {"WAITING_TARGET_ONLINE", "STOPPING_SOURCE", "CLONED_ENQUEUED", "VERIFYING_TARGET"}
+        for record in self.state.migrations.values():
+            if record.get("state") not in active:
+                continue
+            if record.get("source_session"):
+                owned.add(str(record["source_session"]))
+            if record.get("target_session"):
+                owned.add(str(record["target_session"]))
+        return owned
 
     def _oldest_wait(self, queue: Any, now: float) -> float | None:
         if queue is None:
@@ -858,6 +1362,19 @@ class ColabPoolScaler:
             else:
                 external.append(worker)
         return managed, external
+
+
+def _clone_task_id(response: Any) -> str:
+    if isinstance(response, str) and response:
+        return response
+    for name in ("id", "new_task", "task"):
+        value = _get(response, name)
+        if isinstance(value, str) and value:
+            return value
+        nested = _get(value, "id")
+        if nested:
+            return str(nested)
+    raise RuntimeError("clone did not return a task id")
 
 
 def as_timestamp(value: Any) -> float | None:

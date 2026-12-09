@@ -185,6 +185,7 @@ class ColabDriver(CloudDriver):
     workers_prefix = attr.ib(default="cml-colab")
     resource_name = attr.ib(default="gpu")
     tier_fallback = attr.ib(factory=lambda: ["L4", "G4", "T4"])
+    tier_queues = attr.ib(factory=dict)
     high_mem_tiers = attr.ib(factory=list)
     max_account_l4 = attr.ib(default=2)
     queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
@@ -242,7 +243,6 @@ class ColabDriver(CloudDriver):
         task_id: str,
     ) -> str | None:
         tiers = self.resolve_tiers(resource)
-        queues = self.resolve_queues(resource, queue_name)
         try:
             sessions = self.cli.list_sessions()
         except ColabTransientError:
@@ -283,6 +283,7 @@ class ColabDriver(CloudDriver):
                     redact(str(exc)),
                 )
                 return None
+            queues = self.resolve_queues_for_tier(resource, tier, queue_name)
             try:
                 self._bootstrap(
                     session_name=session_name,
@@ -350,6 +351,25 @@ class ColabDriver(CloudDriver):
         if resource.get("gpu_tier"):
             return [str(resource["gpu_tier"])]
         return [str(tier) for tier in self.tier_fallback]
+
+    def resolve_queues_for_tier(
+        self,
+        resource: dict | None,
+        tier: str,
+        queue_name: str,
+    ) -> list[str]:
+        """Choose daemon queues only after the assigned tier is known."""
+        resource = resource or {}
+        mapping = resource.get("tier_queues")
+        if mapping is None:
+            mapping = self.tier_queues or {}
+        normalized = {
+            str(key).upper(): [str(item) for item in value] for key, value in mapping.items()
+        }
+        selected = normalized.get(str(tier).upper())
+        if selected:
+            return selected
+        return self.resolve_queues(resource, queue_name)
 
     def resolve_queues(self, resource: dict | None, queue_name: str) -> list[str]:
         resource = resource or {}
@@ -537,6 +557,7 @@ class ColabDriver(CloudDriver):
             workers_prefix=config.workers_prefix,
             resource_name=config.resource_name,
             tier_fallback=list(config.tier_fallback),
+            tier_queues=dict(config.tier_queues),
             high_mem_tiers=list(config.high_mem_tiers),
             max_account_l4=config.max_account_l4,
             queues=list(config.queues),

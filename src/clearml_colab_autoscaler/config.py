@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
@@ -55,6 +56,18 @@ _FIELD_NAMES = {
     "boot_grace_seconds",
     "spin_up_cooldown_seconds",
     "idle_timeout_minutes",
+    "queue_tier_fallback",
+    "tier_queues",
+    "tier_idle_timeout_minutes",
+    "enable_gpu_upgrade",
+    "upgrade_queue",
+    "upgrade_tag",
+    "upgrade_from_tiers",
+    "upgrade_to_tiers",
+    "upgrade_probe_interval_seconds",
+    "upgrade_min_runtime_seconds",
+    "upgrade_stop_grace_seconds",
+    "upgrade_verify_seconds",
     "max_worker_age_hours",
     "poll_interval_seconds",
     "keepalive_tick_seconds",
@@ -111,6 +124,18 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "boot_grace_seconds": "boot_grace_seconds",
         "spin_up_cooldown_seconds": "spin_up_cooldown_seconds",
         "idle_timeout_minutes": "idle_timeout_minutes",
+        "queue_tier_fallback": "queue_tier_fallback",
+        "tier_queues": "tier_queues",
+        "tier_idle_timeout_minutes": "tier_idle_timeout_minutes",
+        "enable_gpu_upgrade": "enable_gpu_upgrade",
+        "upgrade_queue": "upgrade_queue",
+        "upgrade_tag": "upgrade_tag",
+        "upgrade_from_tiers": "upgrade_from_tiers",
+        "upgrade_to_tiers": "upgrade_to_tiers",
+        "upgrade_probe_interval_seconds": "upgrade_probe_interval_seconds",
+        "upgrade_min_runtime_seconds": "upgrade_min_runtime_seconds",
+        "upgrade_stop_grace_seconds": "upgrade_stop_grace_seconds",
+        "upgrade_verify_seconds": "upgrade_verify_seconds",
         "max_worker_age_hours": "max_worker_age_hours",
         "poll_interval_seconds": "poll_interval_seconds",
         "state_dir": "state_dir",
@@ -153,6 +178,14 @@ def _default_high_priority() -> list[str]:
 
 def _default_preemptible() -> list[str]:
     return ["colab-p2"]
+
+
+def _default_upgrade_from() -> list[str]:
+    return ["T4"]
+
+
+def _default_upgrade_to() -> list[str]:
+    return ["L4"]
 
 
 @dataclass
@@ -198,6 +231,18 @@ class ScalerConfig:
     boot_grace_seconds: float = 300.0
     spin_up_cooldown_seconds: float = 30.0
     idle_timeout_minutes: float = 15.0
+    queue_tier_fallback: dict[str, list[str]] = field(default_factory=dict)
+    tier_queues: dict[str, list[str]] = field(default_factory=dict)
+    tier_idle_timeout_minutes: dict[str, float] = field(default_factory=dict)
+    enable_gpu_upgrade: bool = False
+    upgrade_queue: str = "gpu-upgrade"
+    upgrade_tag: str = "migratable"
+    upgrade_from_tiers: list[str] = field(default_factory=_default_upgrade_from)
+    upgrade_to_tiers: list[str] = field(default_factory=_default_upgrade_to)
+    upgrade_probe_interval_seconds: float = 900.0
+    upgrade_min_runtime_seconds: float = 120.0
+    upgrade_stop_grace_seconds: float = 120.0
+    upgrade_verify_seconds: float = 30.0
     max_worker_age_hours: float = 16.0
     poll_interval_seconds: float = 15.0
 
@@ -260,6 +305,33 @@ class ScalerConfig:
             )
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
+        self.queue_tier_fallback = _normalize_named_lists(
+            self.queue_tier_fallback,
+            upper_keys=False,
+            upper_values=True,
+        )
+        self.tier_queues = _normalize_named_lists(
+            self.tier_queues,
+            upper_keys=True,
+            upper_values=False,
+        )
+        self.tier_idle_timeout_minutes = _normalize_timeouts(self.tier_idle_timeout_minutes)
+        self.upgrade_from_tiers = [tier.upper() for tier in self.upgrade_from_tiers]
+        self.upgrade_to_tiers = [tier.upper() for tier in self.upgrade_to_tiers]
+        _require_name("upgrade_queue", self.upgrade_queue)
+        _require_name("upgrade_tag", self.upgrade_tag)
+        for tier in self.upgrade_from_tiers + self.upgrade_to_tiers:
+            _require_name("upgrade tier", tier)
+        _require_positive(
+            "upgrade_probe_interval_seconds",
+            self.upgrade_probe_interval_seconds,
+            "upgrade_min_runtime_seconds",
+            self.upgrade_min_runtime_seconds,
+            "upgrade_stop_grace_seconds",
+            self.upgrade_stop_grace_seconds,
+            "upgrade_verify_seconds",
+            self.upgrade_verify_seconds,
+        )
         if not (
             self.bootstrap_os_timeout_seconds
             > self.bootstrap_exec_timeout_seconds
@@ -283,6 +355,47 @@ class ScalerConfig:
             self.worker_web_server or self.web_server,
             self.worker_files_server or self.files_server,
         )
+
+
+def _require_name(label: str, value: str) -> None:
+    if not value or not str(value).strip() or ":" in value or "/" in value:
+        raise ConfigError(f"{label} must be non-empty and must not contain ':' or '/'")
+
+
+def _normalize_named_lists(
+    raw: Mapping[str, Any],
+    *,
+    upper_keys: bool,
+    upper_values: bool,
+) -> dict[str, list[str]]:
+    normalized: dict[str, list[str]] = {}
+    for key, values in dict(raw or {}).items():
+        name = str(key).strip()
+        _require_name("mapping key", name)
+        if isinstance(values, str):
+            items = [part.strip() for part in values.split(",") if part.strip()]
+        else:
+            items = [str(item).strip() for item in values]
+        if not items:
+            raise ConfigError(f"mapping {name} must list at least one value")
+        cleaned = [item.upper() if upper_values else item for item in items]
+        for item in cleaned:
+            _require_name(name, item)
+        stored = name.upper() if upper_keys else name
+        normalized[stored] = cleaned
+    return normalized
+
+
+def _normalize_timeouts(raw: Mapping[str, Any]) -> dict[str, float]:
+    normalized: dict[str, float] = {}
+    for key, value in dict(raw or {}).items():
+        name = str(key).strip().upper()
+        _require_name("tier", name)
+        timeout = float(value)
+        if timeout < 0:
+            raise ConfigError(f"tier_idle_timeout_minutes[{name}] must be >= 0")
+        normalized[name] = timeout
+    return normalized
 
 
 def _require_positive(name: str, value: float, *rest: Any) -> None:
@@ -321,7 +434,13 @@ def _field_types() -> dict[str, Any]:
 
 def _coerce(field_name: str, value: Any) -> Any:
     annotation = _field_types()[field_name]
-    if annotation in {"list[str]", list[str]} or str(annotation).startswith("list["):
+    text = str(annotation)
+    if text.startswith("dict["):
+        parsed = json.loads(value) if isinstance(value, str) else value
+        if not isinstance(parsed, Mapping):
+            raise ConfigError(f"{field_name} must be a mapping or JSON object")
+        return dict(parsed)
+    if text.startswith("list[") or annotation in {"list[str]", list[str]}:
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         if isinstance(value, (list, tuple)):

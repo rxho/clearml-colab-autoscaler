@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-Early release (v0.1.0): unit-tested and dry-run verified against ClearML Server 2.4+. See [Architecture](docs/architecture.md).
+v0.2.0: unit-tested and dry-run verified against ClearML Server 2.4+. See [Architecture](docs/architecture.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 
@@ -16,7 +16,9 @@ The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the pub
 - Refuses `spin_down_worker` unless the session id starts with `session_prefix` (default `cml-colab-`). Sibling sessions are untouchable.
 - Keeps the Jupyter kernel awake with a rotating heartbeat. Detached `nohup` does not count as kernel activity.
 - Waits for an idle external worker (`free_worker_grace_seconds`, default 60) and at least `min_queue_wait_seconds` (default 15) before paying for a VM.
-- Scales idle managed workers down after `idle_timeout_minutes` (default 15).
+- Scales idle managed workers down after `idle_timeout_minutes` (default 15). A tier listed in `tier_idle_timeout_minutes` with `0` stays warm until the age drain.
+- Matches supply to the queues a worker actually listens to. `queue_tier_fallback` limits which GPUs a queue may request, and `tier_queues` is chosen only after that GPU is assigned.
+- Optional GPU upgrade (`enable_gpu_upgrade`, default off) acquires the larger runtime first, then clones a `migratable` task. It never calls `tasks.reset` and never stops the source until the clone is running.
 - Drains workers at `max_worker_age_hours` (default 16) without killing a running task. The VM stops as soon as it is idle.
 - Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models.
 - Redacts `proxy-token`, `colab-runtime-proxy-token`, `secret_key`, `CLEARML_API_SECRET_KEY`, and `git_pass` from logs and errors.
