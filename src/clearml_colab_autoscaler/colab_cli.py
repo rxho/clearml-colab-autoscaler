@@ -43,6 +43,14 @@ _ALLOCATION_MARKERS = (
     "UNAVAILABLE",
     "ReadTimeout",
 )
+_TRANSIENT_MARKERS = (
+    "SSLEOFError",
+    "SSLError",
+    "ConnectionError",
+    "Max retries exceeded",
+    "RemoteDisconnected",
+)
+_ERROR_SUMMARY_LIMIT = 400
 
 
 class ColabError(RuntimeError):
@@ -108,6 +116,22 @@ def _is_allocation_failure(text: str) -> bool:
     return any(marker in text for marker in _ALLOCATION_MARKERS)
 
 
+def _is_transient_network(text: str) -> bool:
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def _summarize_error(text: str) -> str:
+    """Keep the exception tail when a Rich traceback would flood the log."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= _ERROR_SUMMARY_LIMIT:
+        return cleaned
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    tail = "\n".join(lines[-6:])
+    if len(tail) > _ERROR_SUMMARY_LIMIT:
+        tail = tail[-_ERROR_SUMMARY_LIMIT:]
+    return tail
+
+
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     if proc.poll() is not None:
         return
@@ -136,7 +160,7 @@ class ColabCLI:
         except ColabTimeoutError as exc:
             raise ColabTransientError(str(exc)) from exc
         if result.returncode != 0:
-            detail = result.stderr or result.stdout or "colab sessions failed"
+            detail = _summarize_error(result.stderr or result.stdout or "colab sessions failed")
             raise ColabTransientError(detail)
         return parse_sessions(result.stdout)
 
@@ -156,15 +180,18 @@ class ColabCLI:
         )
         if result.returncode != 0:
             blob = f"{result.stdout}\n{result.stderr}"
+            summary = _summarize_error(blob)
             if _is_allocation_failure(blob):
-                raise ColabAllocationError(blob)
-            raise ColabCommandError(blob or "colab new failed")
+                raise ColabAllocationError(summary)
+            if _is_transient_network(blob):
+                raise ColabTransientError(summary or "colab new failed")
+            raise ColabCommandError(summary or "colab new failed")
         return result
 
     def stop_session(self, name: str, timeout: float = DEFAULT_STOP_TIMEOUT) -> CommandResult:
         result = self._run(["stop", "-s", name], timeout=timeout)
         if result.returncode != 0:
-            detail = result.stderr or result.stdout or "colab stop failed"
+            detail = _summarize_error(result.stderr or result.stdout or "colab stop failed")
             raise ColabCommandError(detail)
         return result
 
@@ -198,7 +225,7 @@ class ColabCLI:
         ]
         result = self._run(args, timeout=os_timeout, cancel_key=f"exec:{session}")
         if result.returncode != 0:
-            detail = result.stderr or result.stdout or "colab exec failed"
+            detail = _summarize_error(result.stderr or result.stdout or "colab exec failed")
             raise ColabCommandError(detail)
         return result
 

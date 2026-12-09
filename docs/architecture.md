@@ -78,7 +78,7 @@ Colab's idle reaper monitors Jupyter kernel activity, NOT detached `nohup` subpr
 3. **Capacity Limits & Scale-Up**:
    - Respects `max_workers` (default `2`, counting active managed Colab sessions + booting sessions, NOT counting external free workers or unmanaged Colab sessions).
    - Respects `max_account_l4` (default `2`, counting ALL active `Hardware: L4` sessions on the Colab account, including unmanaged sessions!).
-   - Respects `spin_up_cooldown_seconds` (default `30s`) and exponential backoff on consecutive allocation failures (e.g. all tiers returning `503` / `TooManyAssignmentsError`).
+   - Respects `spin_up_cooldown_seconds` (default `30s`) and per-lane exponential backoff when that lane's tiers all fail allocation (for example `503` / `TooManyAssignmentsError`). The cap is `max_alloc_backoff_seconds` (default `120s`). A cooled or failed lane does not block a different lane in the same tick. Transient TLS errors use the base cooldown and do not increase the failure count.
    - All spun-up Colab workers listen to ALL configured queues in priority order (`--queue colab-p0 colab-p1 colab-p2`), maximizing in-place runtime reuse without wasting boot time!
 4. **Idle Scale-Down (`idle_timeout_minutes`, default `15.0`)**:
    - Tracks `idle_since` per managed session whenever the corresponding ClearML worker has `task is None`.

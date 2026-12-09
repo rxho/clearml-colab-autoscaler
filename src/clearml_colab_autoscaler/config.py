@@ -55,6 +55,7 @@ _FIELD_NAMES = {
     "worker_online_timeout_seconds",
     "boot_grace_seconds",
     "spin_up_cooldown_seconds",
+    "max_alloc_backoff_seconds",
     "idle_timeout_minutes",
     "queue_tier_fallback",
     "tier_queues",
@@ -123,6 +124,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "worker_online_timeout_seconds": "worker_online_timeout_seconds",
         "boot_grace_seconds": "boot_grace_seconds",
         "spin_up_cooldown_seconds": "spin_up_cooldown_seconds",
+        "max_alloc_backoff_seconds": "max_alloc_backoff_seconds",
         "idle_timeout_minutes": "idle_timeout_minutes",
         "queue_tier_fallback": "queue_tier_fallback",
         "tier_queues": "tier_queues",
@@ -230,6 +232,7 @@ class ScalerConfig:
     worker_online_timeout_seconds: float = 120.0
     boot_grace_seconds: float = 300.0
     spin_up_cooldown_seconds: float = 30.0
+    max_alloc_backoff_seconds: float = 120.0
     idle_timeout_minutes: float = 15.0
     queue_tier_fallback: dict[str, list[str]] = field(default_factory=dict)
     tier_queues: dict[str, list[str]] = field(default_factory=dict)
@@ -289,6 +292,8 @@ class ScalerConfig:
             self.boot_grace_seconds,
             "spin_up_cooldown_seconds",
             self.spin_up_cooldown_seconds,
+            "max_alloc_backoff_seconds",
+            self.max_alloc_backoff_seconds,
             "idle_timeout_minutes",
             self.idle_timeout_minutes,
             "max_worker_age_hours",

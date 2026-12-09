@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-v0.2.0: unit-tested and dry-run verified against ClearML Server 2.4+. See [Architecture](docs/architecture.md).
+v0.2.1: unit-tested and dry-run verified against ClearML Server 2.4+. Allocation backoff is per GPU lane and capped at `max_alloc_backoff_seconds` (default 120s). See [Architecture](docs/architecture.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 

@@ -75,6 +75,8 @@ scaler:
     T4: 15
   # Managed Colab sessions plus booting sessions. External free workers do not count.
   max_workers: 2
+  # Per-lane cap. A failed G4/A100/H100 attempt must not freeze L4 or T4 for 15 minutes.
+  max_alloc_backoff_seconds: 120
   high_priority_queues:
     - gpu-high-p0
     - gpu-mid-p0

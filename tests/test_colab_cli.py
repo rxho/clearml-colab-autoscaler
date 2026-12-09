@@ -150,6 +150,46 @@ def test_capacity_markers_are_allocation_errors(
         ColabCLI().create_session("cml-colab-l4-abc123", "L4")
 
 
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "SSLEOFError: connection dropped",
+        "SSLError: handshake failed",
+        "ConnectionError: reset",
+        "Max retries exceeded",
+        "RemoteDisconnected",
+    ],
+)
+def test_create_session_network_errors_are_transient(
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+) -> None:
+    proc = FakeProc(stderr=stderr, code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabTransientError, match="SSLEOF|SSLError|ConnectionError|retries|Remote"):
+        ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+
+
+def test_allocation_marker_wins_over_transient_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stderr="HTTP 503\nSSLEOFError: eof", code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabAllocationError):
+        ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+
+
+def test_long_create_error_keeps_the_exception_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    lines = [f"rich-frame-{index} " + ("x" * 40) for index in range(30)]
+    lines.append("SSLEOFError: eof")
+    blob = "\n".join(lines)
+    assert len(blob) > 400
+    proc = FakeProc(stderr=blob, code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabTransientError, match="SSLEOFError") as caught:
+        ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+    assert len(str(caught.value)) <= 400
+    assert "rich-frame-0" not in str(caught.value)
+
+
 def test_allocation_errors_are_typed(monkeypatch: pytest.MonkeyPatch) -> None:
     proc = FakeProc(stderr="HTTP 503 TooManyAssignmentsError", code=1)
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)

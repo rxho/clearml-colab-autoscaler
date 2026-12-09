@@ -269,6 +269,8 @@ class ColabDriver(CloudDriver):
             high_mem = tier.upper() in high_mem_tiers
             try:
                 self.cli.create_session(session_name, tier, high_mem=high_mem)
+            except ColabTransientError:
+                raise
             except Exception as exc:
                 if _is_allocation_failure(exc):
                     self.logger.info(
@@ -306,6 +308,8 @@ class ColabDriver(CloudDriver):
                         session_name,
                         redact(str(cleanup_exc)),
                     )
+                if isinstance(exc, ColabTransientError):
+                    raise
                 return None
             self.keepalive_manager.start(session_name)
             created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

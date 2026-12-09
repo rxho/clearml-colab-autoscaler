@@ -8,7 +8,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from clearml_colab_autoscaler.cli import install_signal_handlers, main, restore_signal_handlers
-from clearml_colab_autoscaler.colab_cli import ColabSession, ColabTransientError
+from clearml_colab_autoscaler.colab_cli import (
+    ColabAllocationError,
+    ColabSession,
+    ColabTransientError,
+)
 from clearml_colab_autoscaler.config import ScalerConfig, load_config
 from clearml_colab_autoscaler.driver import ColabDriver
 from clearml_colab_autoscaler.scaler import PREEMPT_REASON, ColabPoolScaler
@@ -138,6 +142,7 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.enable_gpu_upgrade is False
     assert config.secret_key == ""
     assert config.max_account_l4 == 2
+    assert config.max_alloc_backoff_seconds == 120
 
 
 def test_env_overrides_yaml(tmp_path: Path) -> None:
@@ -1054,3 +1059,103 @@ def test_dockerfile_and_ci_workflow_are_publishable() -> None:
     assert "docker/build-push-action@v6" in workflow
     for excluded in (".git", ".venv", "tests", "uv.lock", "config.yaml"):
         assert excluded in ignore
+
+
+def test_failed_high_tier_does_not_starve_mid_tier(tmp_path: Path) -> None:
+    clock = Clock()
+    high = "gpu-high-p1"
+    mid = "gpu-mid-p1"
+    api_queues = [
+        _queue(high, [_entry(clock, "task-high", 40)]),
+        _queue(mid, [_entry(clock, "task-mid", 40)]),
+    ]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=api_queues, max_workers=2)
+    scaler.config.queues = [high, mid]
+    scaler.config.queue_tier_fallback = {
+        high: ["G4", "A100", "H100"],
+        mid: ["L4"],
+    }
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
+        if tier.upper() in {"G4", "A100", "H100"}:
+            raise ColabAllocationError("HTTP 503")
+        return NS(returncode=0)
+
+    cli.create_session.side_effect = create_session
+    scaler.tick()
+    assert "SPIN_UP_FAILED" in _kinds(scaler)
+    assert "SPIN_UP" in _kinds(scaler)
+    assert any(call.args[1] == "L4" for call in cli.create_session.call_args_list)
+    assert scaler.state.lane_backoff["G4,A100,H100"]["consecutive_alloc_failures"] == 1
+    assert scaler.state.lane_backoff["L4"]["consecutive_alloc_failures"] == 0
+
+    cooled = tmp_path / "cooled"
+    cooled.mkdir()
+    clock2 = Clock()
+    cooled_queues = [
+        _queue(high, [_entry(clock2, "task-high", 40)]),
+        _queue(mid, [_entry(clock2, "task-mid", 40)]),
+    ]
+    scaler2, cli2, _api2 = make_scaler(cooled, clock2, queues=cooled_queues, max_workers=2)
+    scaler2.config.queues = [high, mid]
+    scaler2.config.queue_tier_fallback = {
+        high: ["G4", "A100", "H100"],
+        mid: ["L4"],
+    }
+    scaler2.state.lane_backoff["G4,A100,H100"] = {
+        "last_spin_attempt_at": clock2.t,
+        "consecutive_alloc_failures": 4,
+        "last_attempt_transient": False,
+    }
+    scaler2.tick()
+    assert "SKIP_COOLDOWN" in _kinds(scaler2)
+    assert "SPIN_UP" in _kinds(scaler2)
+    assert all(call.args[1] == "L4" for call in cli2.create_session.call_args_list)
+
+
+def test_backoff_is_capped_by_max_alloc_backoff_seconds(tmp_path: Path) -> None:
+    clock = Clock()
+    legacy = {
+        "consecutive_alloc_failures": 12,
+        "last_spin_attempt_at": clock.t,
+    }
+    payload = (
+        '{"consecutive_alloc_failures": 12, "last_spin_attempt_at": '
+        + str(clock.t)
+        + "}\n"
+    )
+    (tmp_path / "state.json").write_text(payload, encoding="utf-8")
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues)
+    assert scaler.config.max_alloc_backoff_seconds == 120.0
+    assert scaler.state.lane_backoff == {}
+    assert scaler.state.consecutive_alloc_failures == legacy["consecutive_alloc_failures"]
+    lane = "G4,A100,H100"
+    for failures, expected in [(1, 30.0), (2, 60.0), (3, 120.0), (10, 120.0)]:
+        scaler.state.lane_backoff[lane] = {
+            "last_spin_attempt_at": clock.t,
+            "consecutive_alloc_failures": failures,
+            "last_attempt_transient": False,
+        }
+        assert scaler._lane_cooldown_remaining(lane, clock.t) == expected
+    remaining = scaler._lane_cooldown_remaining(lane, clock.t)
+    assert remaining < 900
+    scaler.state.lane_backoff.clear()
+    scaler.tick()
+    assert "SPIN_UP" in _kinds(scaler)
+    assert "SKIP_COOLDOWN" not in _kinds(scaler)
+    cli.create_session.assert_called()
+
+
+def test_transient_ssl_error_on_create_does_not_escalate_backoff(tmp_path: Path) -> None:
+    clock = Clock()
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues)
+    cli.create_session.side_effect = ColabTransientError("SSLEOFError: eof")
+    scaler.tick()
+    assert "SPIN_UP_ABORTED" in _kinds(scaler)
+    lane = "L4,G4,T4"
+    record = scaler.state.lane_backoff[lane]
+    assert record["consecutive_alloc_failures"] == 0
+    assert record["last_attempt_transient"] is True
+    assert scaler._lane_cooldown_remaining(lane, clock.t) == scaler.config.spin_up_cooldown_seconds
