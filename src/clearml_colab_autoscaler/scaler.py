@@ -503,7 +503,8 @@ class ColabPoolScaler:
     ) -> list[ScalerAction]:
         queue_name = eligible[0][0]
         lane = self._queue_lane(queue_name)
-        remaining = self._lane_cooldown_remaining(lane, now)
+        check_at = self._clock()
+        remaining = self._lane_cooldown_remaining(lane, check_at)
         if remaining > 0:
             return [
                 ScalerAction(
@@ -518,7 +519,7 @@ class ColabPoolScaler:
         )
         if self.dry_run:
             return [ScalerAction("WOULD_SPIN_UP", queue=queue_name, detail=detail)]
-        self._mark_lane_attempt(lane, now)
+        self._mark_lane_attempt(lane, check_at)
         tiers = self.config.queue_tier_fallback.get(queue_name, self.config.tier_fallback)
         resource = {
             "tier_fallback": list(tiers),
@@ -536,7 +537,7 @@ class ColabPoolScaler:
                 task_id="",
             )
         except ColabTransientError as exc:
-            self._mark_lane_transient(lane, now)
+            self._mark_lane_transient(lane, self._clock())
             self.logger.error("spin up aborted by transient colab error: %s", redact(str(exc)))
             return [
                 ScalerAction(
@@ -546,11 +547,11 @@ class ColabPoolScaler:
                 )
             ]
         except Exception as exc:
-            self._note_lane_failure(lane)
+            self._note_lane_failure(lane, self._clock())
             self.logger.error("spin up failed: %s", redact(str(exc)))
             return [ScalerAction("SPIN_UP_FAILED", queue=queue_name, detail=redact(str(exc)))]
         if not session_name:
-            self._note_lane_failure(lane)
+            self._note_lane_failure(lane, self._clock())
             return [
                 ScalerAction(
                     "SPIN_UP_FAILED",
@@ -558,8 +559,9 @@ class ColabPoolScaler:
                     detail=f"lane={lane} all tiers failed allocation",
                 )
             ]
-        self._note_lane_success(lane, now)
-        self._note_success(now, session_name)
+        finished_at = self._clock()
+        self._note_lane_success(lane, finished_at)
+        self._note_success(finished_at, session_name)
         return [ScalerAction("SPIN_UP", session_name=session_name, queue=queue_name, detail=detail)]
 
     def _maybe_preempt(
@@ -714,8 +716,9 @@ class ColabPoolScaler:
         record["last_spin_attempt_at"] = now
         record["last_attempt_transient"] = True
 
-    def _note_lane_failure(self, lane: str) -> None:
+    def _note_lane_failure(self, lane: str, now: float) -> None:
         record = self._lane_record(lane)
+        record["last_spin_attempt_at"] = now
         failures = int(record.get("consecutive_alloc_failures") or 0) + 1
         record["consecutive_alloc_failures"] = failures
         record["last_attempt_transient"] = False
@@ -920,8 +923,8 @@ class ColabPoolScaler:
         capacity_allows = self._upgrade_capacity_allows_probe(sessions, now)
         if not probe_allowed or not capacity_allows:
             return actions
-        self.state.last_upgrade_probe_at = now
         target = self._probe_upgrade_target(now)
+        self.state.last_upgrade_probe_at = self._clock()
         if not target:
             return [
                 ScalerAction(
@@ -1015,7 +1018,7 @@ class ColabPoolScaler:
             self.logger.info("upgrade probe skipped: %s", redact(str(exc)))
             return None
         if session_name:
-            self._note_success(now, session_name)
+            self._note_success(self._clock(), session_name)
         return session_name
 
     def _start_source_stop(

@@ -1159,3 +1159,51 @@ def test_transient_ssl_error_on_create_does_not_escalate_backoff(tmp_path: Path)
     assert record["consecutive_alloc_failures"] == 0
     assert record["last_attempt_transient"] is True
     assert scaler._lane_cooldown_remaining(lane, clock.t) == scaler.config.spin_up_cooldown_seconds
+
+
+def test_slow_spin_up_records_post_call_cooldown_timestamp(tmp_path: Path) -> None:
+    clock = Clock()
+    high = "gpu-high-p1"
+    mid = "gpu-mid-p1"
+    api_queues = [
+        _queue(high, [_entry(clock, "task-high", 40)]),
+        _queue(mid, [_entry(clock, "task-mid", 40)]),
+    ]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=api_queues, max_workers=2)
+    scaler.config.queues = [high, mid]
+    scaler.config.queue_tier_fallback = {
+        high: ["G4", "A100", "H100"],
+        mid: ["L4"],
+    }
+    mid_should_succeed = False
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
+        clock.advance(34.0)
+        if tier.upper() == "L4" and mid_should_succeed:
+            return NS(returncode=0)
+        raise ColabAllocationError("HTTP 503")
+
+    cli.create_session.side_effect = create_session
+
+    # Tick 1: High takes 3*34=102s and fails; Mid takes 34s (to +136s) and fails.
+    t0 = clock.t
+    scaler.tick()
+    assert scaler.state.lane_backoff["G4,A100,H100"]["last_spin_attempt_at"] == t0 + 102.0
+    assert scaler.state.lane_backoff["L4"]["last_spin_attempt_at"] == t0 + 136.0
+
+    # Tick 2 (+5s -> t0+141): High 30s cooldown (t0+132) expired, so High tries again
+    # (takes 102s -> t0+243, failures=2 -> 60s cooldown until t0+303).
+    # Mid checks real clock t0+243 (> t0+166) and succeeds immediately without waiting.
+    clock.advance(5.0)
+    mid_should_succeed = True
+    scaler.tick()
+    assert scaler.state.lane_backoff["G4,A100,H100"]["consecutive_alloc_failures"] == 2
+    assert scaler.state.lane_backoff["G4,A100,H100"]["last_spin_attempt_at"] == t0 + 243.0
+    assert "SPIN_UP" in _kinds(scaler)
+
+    # Tick 3 (+5s -> t0+282): High is genuinely still in 60s cooldown (expires t0+303).
+    clock.advance(5.0)
+    cli.create_session.reset_mock()
+    scaler.tick()
+    assert "SKIP_COOLDOWN" in _kinds(scaler)
+    assert cli.create_session.call_count == 0
