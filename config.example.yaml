@@ -103,8 +103,9 @@ scaler:
   boot_grace_seconds: 300
   spin_up_cooldown_seconds: 30
   idle_timeout_minutes: 15
-  # Colab Pro+ runtimes die near 24h. Drain at 16h and stop only once idle.
-  max_worker_age_hours: 18
+  # Colab Pro+ runtimes die near 24h. Drain at 15h so a 6-8h training run has
+  # hours of buffer before the hard recycle wall, and stop only once idle.
+  max_worker_age_hours: 15
   poll_interval_seconds: 15
   # Observability: one long-lived ClearML monitor task scrapes compute-unit
   # balance, idle burn, and GPU utilization/power. Reporting never raises into
@@ -123,7 +124,7 @@ scaler:
   underutil_power_pct: 60
   underutil_alert_minutes: 15
   tier_tdp_watts: {T4: 70, L4: 72, G4: 300, A100: 400, H100: 700}
-  tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 7.5, A100: 12, H100: 18}
+  tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 12.35, A100: 12, H100: 18}
   state_dir: /var/lib/clearml-colab-autoscaler
 
 keepalive:

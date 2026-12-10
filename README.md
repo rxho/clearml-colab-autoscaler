@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-v0.3.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds pool observability: `colab usage` balance and burn-rate curves, idle-burn accounting, GPU utilization/power diagnostics, and optional low-balance fuses (`min_cu_balance`, `high_tier_min_cu_balance`) published to a long-lived ClearML monitor task without `Task.init()`. See [Architecture](docs/architecture.md).
+v0.3.1: unit-tested and dry-run verified against ClearML Server 2.4+. Adds pool observability: `colab usage` balance and burn-rate curves, idle-burn accounting, GPU utilization/power diagnostics, and optional low-balance fuses (`min_cu_balance`, `high_tier_min_cu_balance`) published to a long-lived ClearML monitor task without `Task.init()`. A shutdown race that could leave a freshly dequeued task stuck `in_progress` is now detected and the task is recovered automatically. See [Architecture](docs/architecture.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 
@@ -19,7 +19,7 @@ The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the pub
 - Scales idle managed workers down after `idle_timeout_minutes` (default 15). A tier listed in `tier_idle_timeout_minutes` with `0` stays warm until the age drain.
 - Matches supply to the queues a worker actually listens to. `queue_tier_fallback` limits which GPUs a queue may request, and `tier_queues` is chosen only after that GPU is assigned.
 - Optional GPU upgrade (`enable_gpu_upgrade`, default off) acquires the larger runtime first, then clones a `migratable` task. It never calls `tasks.reset` and never stops the source until the clone is running.
-- Drains workers at `max_worker_age_hours` (default 16) without killing a running task. The VM stops as soon as it is idle.
+- Drains workers at `max_worker_age_hours` (default 15) without killing a running task. The VM stops as soon as it is idle, and any task the worker dequeued during the shutdown race is stopped, reset, and requeued automatically.
 - Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models.
 - Redacts `proxy-token`, `colab-runtime-proxy-token`, `secret_key`, `CLEARML_API_SECRET_KEY`, and `git_pass` from logs and errors.
 - `SIGINT` / `SIGTERM` stop keepalive threads only. A container restart does not stop running Colab sessions.

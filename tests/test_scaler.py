@@ -138,7 +138,7 @@ def test_example_config_loads_without_secrets() -> None:
     }
     assert config.high_priority_queues == ["gpu-high-p0", "gpu-mid-p0", "gpu-low-p0"]
     assert config.preemptible_queues == ["gpu-low-p1"]
-    assert config.max_worker_age_hours == 18
+    assert config.max_worker_age_hours == 15
     assert config.enable_gpu_upgrade is False
     assert config.secret_key == ""
     assert config.max_account_l4 == 2
@@ -1486,3 +1486,146 @@ def test_slow_spin_up_records_post_call_cooldown_timestamp(tmp_path: Path) -> No
     scaler.tick()
     assert "SKIP_COOLDOWN" in _kinds(scaler)
     assert cli.create_session.call_count == 0
+
+
+def test_drain_stop_recovers_task_dequeued_during_shutdown_race(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-race01"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    idle = _worker(clock, worker_id=worker_id)
+    org_pip = "torch==2.0\nnumpy<2\npandas\nscipy\npyyaml"
+    agent_pip = "\n".join(f"dbus-python=={index}.0" for index in range(500))
+    orphan = NS(
+        id="orphan-task",
+        name="orphan",
+        status="in_progress",
+        last_worker=worker_id,
+        execution=NS(queue="queue-mid-1"),
+        script=NS(requirements=NS(org_pip=org_pip, pip=agent_pip)),
+        started=_aware(clock, 5),
+    )
+
+    def tasks_get_all(**kwargs: object) -> NS:
+        if "status" in kwargs:
+            return NS(tasks=[orphan])
+        return NS(tasks=[])
+
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(session, "L4")],
+        workers=[idle],
+        queues=[_queue("gpu-mid-p1", [], "queue-mid-1")],
+        enable_monitor=False,
+    )
+    scaler.state.sessions[session] = {
+        "created_at": clock.t - 2 * 3600,
+        "first_seen_at": clock.t - 2 * 3600,
+        "idle_since": clock.t - 3600,
+        "draining": True,
+        "ever_online": True,
+        "offline_since": None,
+        "tier": "L4",
+        "worker_id": worker_id,
+        "queues": ["gpu-mid-p1"],
+    }
+    api.tasks.get_all.side_effect = tasks_get_all
+    listed = [_session(session, "L4")]
+
+    def list_sessions() -> list[ColabSession]:
+        if cli.stop_session.called:
+            return []
+        return listed
+
+    cli.list_sessions.side_effect = list_sessions
+    scaler.tick()
+
+    cli.stop_session.assert_called_once_with(session)
+    api.tasks.get_all.assert_called_once()
+    api.tasks.stop.assert_called_once_with(
+        task="orphan-task",
+        force=True,
+        status_reason="Recovered from worker shutdown race",
+    )
+    api.tasks.reset.assert_called_once_with(task="orphan-task", force=True, clear_all=False)
+    api.tasks.set_requirements.assert_called_once_with(
+        task="orphan-task",
+        requirements={"pip": org_pip, "org_pip": org_pip},
+    )
+    api.tasks.enqueue.assert_called_once_with(task="orphan-task", queue_name="gpu-mid-p1")
+    kinds = [
+        entry[0]
+        for entry in api.mock_calls
+        if entry[0] in {"tasks.stop", "tasks.reset", "tasks.set_requirements", "tasks.enqueue"}
+    ]
+    assert kinds == ["tasks.stop", "tasks.reset", "tasks.set_requirements", "tasks.enqueue"]
+    assert agent_pip not in str(api.tasks.set_requirements.call_args)
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    action = next(a for a in scaler.last_actions if a.kind == "RECOVER_ORPHAN_TASK")
+    assert action.session_name == session
+    assert action.task_id == "orphan-task"
+    assert action.queue == "gpu-mid-p1"
+    entry = scaler.state.recently_stopped_workers[worker_id]
+    assert entry["session_name"] == session
+    assert entry["queues"] == ["gpu-mid-p1"]
+
+
+def test_recently_stopped_worker_tracking_expires_after_window(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-t4-old01"
+    worker_id = f"cml-colab:gpu:T4:{session}"
+    orphan = NS(
+        id="orphan-task",
+        name="orphan",
+        status="in_progress",
+        last_worker=worker_id,
+        execution=NS(queue=""),
+        script=NS(requirements=NS(org_pip="", pip="")),
+        started=_aware(clock, 5),
+    )
+
+    class EntityList:
+        def __init__(self, items: list[object]) -> None:
+            self._items = items
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            return iter(self._items)
+
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[],
+        enable_monitor=False,
+    )
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(tasks=EntityList([orphan]))
+
+    scaler.state.recently_stopped_workers[worker_id] = {
+        "session_name": session,
+        "stopped_at": clock.t - 91.0,
+        "queues": ["colab-p0"],
+    }
+    scaler.tick()
+    api.tasks.get_all.assert_not_called()
+    assert worker_id not in scaler.state.recently_stopped_workers
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
+
+    scaler.state.recently_stopped_workers[worker_id] = {
+        "session_name": session,
+        "stopped_at": clock.t - 10.0,
+        "queues": ["colab-p0"],
+    }
+    scaler.tick()
+    api.tasks.get_all.assert_called_once()
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    api.tasks.enqueue.assert_called_once_with(task="orphan-task", queue_name="colab-p0")
+    api.tasks.set_requirements.assert_not_called()
+
+    api.tasks.get_all.reset_mock()
+    api.tasks.enqueue.reset_mock()
+    clock.advance(120)
+    scaler.tick()
+    api.tasks.get_all.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+    assert worker_id not in scaler.state.recently_stopped_workers

@@ -219,7 +219,7 @@ def _default_tier_tdp() -> dict[str, float]:
 
 
 def _default_tier_cu() -> dict[str, float]:
-    return {"T4": 1.32, "L4": 2.73, "G4": 7.5, "A100": 12.0, "H100": 18.0}
+    return {"T4": 1.32, "L4": 2.73, "G4": 12.35, "A100": 12.0, "H100": 18.0}
 
 
 @dataclass
@@ -278,7 +278,7 @@ class ScalerConfig:
     upgrade_min_runtime_seconds: float = 120.0
     upgrade_stop_grace_seconds: float = 240.0
     upgrade_verify_seconds: float = 30.0
-    max_worker_age_hours: float = 16.0
+    max_worker_age_hours: float = 15.0
     poll_interval_seconds: float = 15.0
 
     enable_monitor: bool = True

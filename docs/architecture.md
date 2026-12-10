@@ -84,14 +84,15 @@ Colab's idle reaper monitors Jupyter kernel activity, NOT detached `nohup` subpr
    - Tracks `idle_since` per managed session whenever the corresponding ClearML worker has `task is None`.
    - Resets `idle_since` immediately when `worker.task is not None`.
    - When `now - idle_since >= idle_timeout_minutes * 60` AND there are no waiting tasks in watched queues (or managed idle workers exceed pending tasks), calls `driver.spin_down_worker(session_name)`.
-5. **16h Graceful Drain (`max_worker_age_hours`, default `16.0`)**:
-   - Colab Pro+ runtimes have a ~24h wall-clock limit.
+5. **15h Graceful Drain (`max_worker_age_hours`, default `15.0`)**:
+   - Colab Pro+ runtimes have a ~24h wall-clock limit; draining at 15h leaves a 9h buffer for a 6-8h run to finish and upload.
    - Tracks session creation time (persisted in a small local JSON state file under `state_dir`, e.g. `/var/lib/clearml-colab-autoscaler/state.json`, with fallback to `first_seen_at` on recovery).
    - Once a managed session reaches `age >= max_worker_age_hours`:
      - Marks it **draining**.
      - NEVER hard-kills a running task!
      - Does NOT count draining workers as available idle capacity for new queued tasks.
      - As soon as `worker.task is None`, IMMEDIATELY calls `driver.spin_down_worker(session_name)` (bypassing `idle_timeout_minutes`) so a fresh worker can replace it cleanly.
+     - Shutdown race guard: a verified stop records the dead worker id in `recently_stopped_workers` for 90 seconds. If that worker had just dequeued a task into `in_progress`, the scaler stops it with `force=True`, resets it (`force=True, clear_all=False`), restores its `org_pip`, and requeues it to its original queue — the task surfaces as `RECOVER_ORPHAN_TASK` instead of becoming a zombie. Entries expire after the window, and tasks belonging to an in-flight migration are never touched.
 6. **Optional Safe Preemption (`enable_preemption`, default `False`)**:
    - Only activates when ALL conditions hold:
      1. `enable_preemption` is `True`.

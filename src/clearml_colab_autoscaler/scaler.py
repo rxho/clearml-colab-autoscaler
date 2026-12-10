@@ -22,13 +22,14 @@ from .colab_cli import ColabSession, ColabTransientError, ColabUsage
 from .config import ScalerConfig
 from .driver import ColabDriver
 from .keepalive import KeepaliveManager
-from .monitor import PoolMonitor
+from .monitor import PoolMonitor, _unwrap_list
 from .redact import redact
 
 logger = logging.getLogger("clearml_colab_autoscaler.scaler")
 
 PREEMPT_REASON = "Preempted by higher-priority queue"
 _HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
+_STOP_RACE_WINDOW_SECONDS = 90.0
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class ScalerState:
         self.last_usage: dict[str, Any] | None = None
         self.underutil_since: dict[str, float] = {}
         self.telemetry: dict[str, Any] = {}
+        self.recently_stopped_workers: dict[str, dict[str, Any]] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -99,6 +101,10 @@ class ScalerState:
         )
         telemetry = raw.get("telemetry")
         self.telemetry = dict(telemetry) if isinstance(telemetry, dict) else {}
+        stopped = raw.get("recently_stopped_workers")
+        self.recently_stopped_workers = (
+            dict(stopped) if isinstance(stopped, dict) else {}
+        )
 
     def save(self) -> None:
         payload = {
@@ -116,6 +122,7 @@ class ScalerState:
             "last_usage": self.last_usage,
             "underutil_since": self.underutil_since,
             "telemetry": self.telemetry,
+            "recently_stopped_workers": self.recently_stopped_workers,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -197,9 +204,12 @@ class ColabPoolScaler:
         queues = self._load_queues()
         planned_down: set[str] = set()
 
-        actions.extend(self._recover_orphans(sessions, managed, now, planned_down))
+        actions.extend(self._recover_stopped_worker_tasks(queues, now, sessions))
+        actions.extend(self._recover_orphans(sessions, managed, queues, now, planned_down))
         actions.extend(self._forget_missing(sessions))
-        actions.extend(self._reconcile_upgrades(sessions, managed, external, now, planned_down))
+        actions.extend(
+            self._reconcile_upgrades(sessions, managed, external, queues, now, planned_down)
+        )
         actions.extend(self._scale_down(sessions, managed, queues, now, planned_down))
         eligible, demand_actions = self._eligible_tasks(queues, external, now)
         actions.extend(demand_actions)
@@ -300,6 +310,7 @@ class ColabPoolScaler:
         self,
         sessions: list[ColabSession],
         managed: list[Any],
+        queues: dict[str, Any],
         now: float,
         planned_down: set[str],
     ) -> list[ScalerAction]:
@@ -321,13 +332,14 @@ class ColabPoolScaler:
                 continue
             else:
                 detail = "startup orphan has no online ClearML worker past boot grace"
-            actions.append(
+            actions.extend(
                 self._stop(
                     session.name,
                     "SPIN_DOWN",
                     "WOULD_SPIN_DOWN",
                     detail,
                     planned_down,
+                    queues=queues,
                 )
             )
         return actions
@@ -378,13 +390,14 @@ class ColabPoolScaler:
             if name in self._migration_owned_sessions():
                 continue
             if record.get("draining"):
-                actions.append(
+                actions.extend(
                     self._stop(
                         name,
                         "SPIN_DOWN",
                         "WOULD_SPIN_DOWN",
                         "draining worker is idle; stopping immediately",
                         planned_down,
+                        queues=queues,
                     )
                 )
                 continue
@@ -411,13 +424,14 @@ class ColabPoolScaler:
                 timeout = self._idle_timeout_seconds(name)
                 if timeout <= 0 or now - idle_since < timeout:
                     continue
-                actions.append(
+                actions.extend(
                     self._stop(
                         name,
                         "SPIN_DOWN",
                         "WOULD_SPIN_DOWN",
                         "idle timeout elapsed and idle workers exceed pending tasks",
                         planned_down,
+                        queues=queues,
                     )
                 )
                 released += 1
@@ -687,29 +701,174 @@ class ColabPoolScaler:
         dry_kind: str,
         detail: str,
         planned_down: set[str],
-    ) -> ScalerAction:
+        queues: dict[str, Any] | None = None,
+    ) -> list[ScalerAction]:
         if self.dry_run:
             planned_down.add(session_name)
-            return ScalerAction(dry_kind, session_name=session_name, detail=detail)
+            return [ScalerAction(dry_kind, session_name=session_name, detail=detail)]
         try:
             self.driver.spin_down_worker(session_name)
         except Exception as exc:
             self.logger.error("spin down %s failed: %s", session_name, redact(str(exc)))
-            return ScalerAction(
-                "SPIN_DOWN_FAILED",
-                session_name=session_name,
-                detail=redact(str(exc)),
-            )
+            return [
+                ScalerAction(
+                    "SPIN_DOWN_FAILED",
+                    session_name=session_name,
+                    detail=redact(str(exc)),
+                )
+            ]
         if not getattr(self.driver, "last_stop_verified", False):
-            return ScalerAction(
-                "SPIN_DOWN_UNVERIFIED",
-                session_name=session_name,
-                detail=detail + "; stop not confirmed, keeping local state",
-            )
+            return [
+                ScalerAction(
+                    "SPIN_DOWN_UNVERIFIED",
+                    session_name=session_name,
+                    detail=detail + "; stop not confirmed, keeping local state",
+                )
+            ]
         planned_down.add(session_name)
-        self.state.sessions.pop(session_name, None)
+        record = self.state.sessions.pop(session_name, None) or {}
         self.state.booting.pop(session_name, None)
-        return ScalerAction(live_kind, session_name=session_name, detail=detail)
+        actions = [ScalerAction(live_kind, session_name=session_name, detail=detail)]
+        if self._register_stopped_worker(session_name, record):
+            # A worker pulled a task from the queue while we were stopping it.
+            if queues is not None:
+                actions.extend(self._recover_stopped_worker_tasks(queues, self._clock()))
+        return actions
+
+    def _register_stopped_worker(self, session_name: str, record: dict[str, Any]) -> str:
+        """Remember the dead worker's id so its last dequeue can be recovered."""
+        worker_id = str(record.get("worker_id") or "") or self._fallback_worker_id(
+            session_name, record
+        )
+        if not worker_id:
+            return ""
+        self.state.recently_stopped_workers[worker_id] = {
+            "session_name": session_name,
+            "stopped_at": self._clock(),
+            "queues": list(record.get("queues") or self.config.queues),
+        }
+        return worker_id
+
+    def _fallback_worker_id(self, session_name: str, record: dict[str, Any]) -> str:
+        tier = str(record.get("tier") or "").upper() or self._session_tier(session_name)
+        if not tier:
+            return ""
+        try:
+            return self.driver.build_worker_id(
+                self.config.workers_prefix,
+                tier,
+                session_name,
+            )
+        except Exception:
+            return ""
+
+    def _recover_stopped_worker_tasks(
+        self,
+        queues: dict[str, Any],
+        now: float,
+        sessions: list[ColabSession] | None = None,
+    ) -> list[ScalerAction]:
+        """Requeue tasks a just-stopped worker dequeued during the shutdown race."""
+        stopped = self.state.recently_stopped_workers
+        for worker_id in list(stopped):
+            entry = stopped[worker_id]
+            if now - float(entry.get("stopped_at") or now) > _STOP_RACE_WINDOW_SECONDS:
+                stopped.pop(worker_id, None)
+        live_sessions = {session.name for session in (sessions or ())}
+        eligible_stopped = {
+            worker_id: entry
+            for worker_id, entry in stopped.items()
+            if str(entry.get("session_name") or "") not in live_sessions
+        }
+        if not eligible_stopped:
+            return []
+        try:
+            response = self.api_client.tasks.get_all(
+                status=["in_progress"],
+                only_fields=[
+                    "id",
+                    "name",
+                    "status",
+                    "last_worker",
+                    "execution",
+                    "script",
+                    "started",
+                ],
+            )
+        except Exception as exc:
+            self.logger.warning("orphan recovery query failed: %s", redact(str(exc)))
+            return []
+        migrated = set(self.state.migrations)
+        for record in self.state.migrations.values():
+            migrated.add(str(record.get("old_task_id") or ""))
+            migrated.add(str(record.get("new_task_id") or ""))
+        actions: list[ScalerAction] = []
+        for task in _unwrap_list(response, "tasks"):
+            task_id = str(_get(task, "id") or "")
+            last_worker = str(_get(task, "last_worker") or "")
+            record = eligible_stopped.get(last_worker)
+            if not task_id or record is None or task_id in migrated:
+                continue
+            try:
+                target_queue = self._orphan_target_queue(task, record, queues)
+                org_pip = _org_pip_requirements(task)
+                self.api_client.tasks.stop(
+                    task=task_id,
+                    force=True,
+                    status_reason="Recovered from worker shutdown race",
+                )
+                self.api_client.tasks.reset(task=task_id, force=True, clear_all=False)
+                if org_pip:
+                    self._restore_org_pip(task_id, task)
+                self.api_client.tasks.enqueue(task=task_id, queue_name=target_queue)
+            except Exception as exc:
+                self.logger.warning(
+                    "orphan recovery of %s failed: %s",
+                    task_id,
+                    redact(str(exc)),
+                )
+                continue
+            detail = (
+                f"task {task_id} was dequeued by stopped worker {last_worker}; "
+                f"requeued to {target_queue}"
+            )
+            self.logger.warning("%s", detail)
+            actions.append(
+                ScalerAction(
+                    "RECOVER_ORPHAN_TASK",
+                    session_name=str(record.get("session_name") or ""),
+                    task_id=task_id,
+                    queue=target_queue,
+                    detail=detail,
+                )
+            )
+        return actions
+
+    def _orphan_target_queue(
+        self,
+        task: Any,
+        record: dict[str, Any],
+        queues: dict[str, Any],
+    ) -> str:
+        raw = _get(_get(task, "execution"), "queue")
+        if raw:
+            name = str(raw)
+            if name in queues:
+                return name
+            by_id = {
+                str(_get(queue, "id") or ""): queue_name
+                for queue_name, queue in queues.items()
+            }
+            mapped = by_id.get(name)
+            if mapped:
+                return mapped
+        for queue_name in record.get("queues") or ():
+            if queue_name != self.config.upgrade_queue:
+                return str(queue_name)
+        for queue_name in self.config.queues:
+            if queue_name != self.config.upgrade_queue:
+                return queue_name
+        return self.config.queues[0]
 
     def _note_success(self, now: float, session_name: str) -> None:
         metadata = self.driver.last_metadata or {}
@@ -988,6 +1147,7 @@ class ColabPoolScaler:
         sessions: list[ColabSession],
         managed: list[Any],
         external: list[Any],
+        queues: dict[str, Any],
         now: float,
         planned_down: set[str],
     ) -> list[ScalerAction]:
@@ -996,7 +1156,9 @@ class ColabPoolScaler:
         actions: list[ScalerAction] = []
         for key in list(self.state.migrations):
             actions.extend(
-                self._advance_migration(key, sessions, managed, external, now, planned_down)
+                self._advance_migration(
+                    key, sessions, managed, external, queues, now, planned_down
+                )
             )
         if self.state.migrations:
             return actions
@@ -1156,6 +1318,7 @@ class ColabPoolScaler:
         sessions: list[ColabSession],
         managed: list[Any],
         external: list[Any],
+        queues: dict[str, Any],
         now: float,
         planned_down: set[str],
     ) -> list[ScalerAction]:
@@ -1176,6 +1339,7 @@ class ColabPoolScaler:
                 sessions,
                 managed,
                 external,
+                queues,
                 now,
                 planned_down,
             )
@@ -1305,6 +1469,7 @@ class ColabPoolScaler:
         sessions: list[ColabSession],
         managed: list[Any],
         external: list[Any],
+        queues: dict[str, Any],
         now: float,
         planned_down: set[str],
     ) -> list[ScalerAction]:
@@ -1329,12 +1494,13 @@ class ColabPoolScaler:
             ]
         if target_ok and self._source_is_idle(managed, source):
             try:
-                action = self._stop(
+                actions = self._stop(
                     source,
                     "UPGRADE_CUTOVER",
                     "WOULD_SPIN_DOWN",
                     "upgrade cutover",
                     planned_down,
+                    queues=queues,
                 )
             except Exception as exc:
                 self.logger.error("upgrade cutover stop failed: %s", redact(str(exc)))
@@ -1346,10 +1512,13 @@ class ColabPoolScaler:
                         detail=redact(str(exc)),
                     )
                 ]
-            if action.kind == "SPIN_DOWN_UNVERIFIED":
-                return [action]
+            if any(action.kind == "SPIN_DOWN_UNVERIFIED" for action in actions):
+                return actions
             self.state.migrations.pop(key, None)
-            return [ScalerAction("UPGRADE_CUTOVER", session_name=source, task_id=new_task)]
+            actions.append(
+                ScalerAction("UPGRADE_CUTOVER", session_name=source, task_id=new_task)
+            )
+            return actions
         if not target_ok and now - started > self.config.upgrade_verify_seconds:
             self._abandon_migration(key, "upgraded task did not start on the target tier")
             return [ScalerAction("UPGRADE_ABORTED", task_id=new_task, detail="verify timeout")]
