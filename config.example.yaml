@@ -106,6 +106,24 @@ scaler:
   # Colab Pro+ runtimes die near 24h. Drain at 16h and stop only once idle.
   max_worker_age_hours: 18
   poll_interval_seconds: 15
+  # Observability: one long-lived ClearML monitor task scrapes compute-unit
+  # balance, idle burn, and GPU utilization/power. Reporting never raises into
+  # the scheduler loop, and no Task.init() is used.
+  enable_monitor: true
+  monitor_interval_seconds: 300
+  monitor_project: DevOps
+  monitor_task_name: Colab Pool Monitor
+  # Cost fuses. 0 disables. Below min_cu_balance no new VM is created at all;
+  # below high_tier_min_cu_balance only low-cost tiers (L4/T4, ...) spin up.
+  min_cu_balance: 0
+  high_tier_min_cu_balance: 0
+  # Diagnostics only alert; they never stop a warm session.
+  warm_idle_alert_minutes: 15
+  underutil_gpu_pct: 40
+  underutil_power_pct: 60
+  underutil_alert_minutes: 15
+  tier_tdp_watts: {T4: 70, L4: 72, G4: 300, A100: 400, H100: 700}
+  tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 7.5, A100: 12, H100: 18}
   state_dir: /var/lib/clearml-colab-autoscaler
 
 keepalive:

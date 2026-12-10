@@ -18,15 +18,17 @@ from typing import Any
 
 from clearml.automation.auto_scaler import WorkerId
 
-from .colab_cli import ColabSession, ColabTransientError
+from .colab_cli import ColabSession, ColabTransientError, ColabUsage
 from .config import ScalerConfig
 from .driver import ColabDriver
 from .keepalive import KeepaliveManager
+from .monitor import PoolMonitor
 from .redact import redact
 
 logger = logging.getLogger("clearml_colab_autoscaler.scaler")
 
 PREEMPT_REASON = "Preempted by higher-priority queue"
+_HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,12 @@ class ScalerState:
         self.last_upgrade_probe_at: float | None = None
         self.consecutive_alloc_failures: int = 0
         self.lane_backoff: dict[str, dict[str, Any]] = {}
+        self.monitor_task_id: str | None = None
+        self.monitor_step: int = 0
+        self.last_monitor_at: float | None = None
+        self.last_usage: dict[str, Any] | None = None
+        self.underutil_since: dict[str, float] = {}
+        self.telemetry: dict[str, Any] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -78,6 +86,19 @@ class ScalerState:
         # Old files have no lane_backoff. Do not copy the global freeze into lanes.
         lanes = raw.get("lane_backoff")
         self.lane_backoff = dict(lanes) if isinstance(lanes, dict) else {}
+        self.monitor_task_id = raw.get("monitor_task_id") or None
+        self.monitor_step = int(raw.get("monitor_step") or 0)
+        self.last_monitor_at = raw.get("last_monitor_at")
+        usage = raw.get("last_usage")
+        self.last_usage = dict(usage) if isinstance(usage, dict) else None
+        underutil = raw.get("underutil_since")
+        self.underutil_since = (
+            {str(key): float(value) for key, value in underutil.items()}
+            if isinstance(underutil, dict)
+            else {}
+        )
+        telemetry = raw.get("telemetry")
+        self.telemetry = dict(telemetry) if isinstance(telemetry, dict) else {}
 
     def save(self) -> None:
         payload = {
@@ -89,6 +110,12 @@ class ScalerState:
             "last_upgrade_probe_at": self.last_upgrade_probe_at,
             "consecutive_alloc_failures": self.consecutive_alloc_failures,
             "lane_backoff": self.lane_backoff,
+            "monitor_task_id": self.monitor_task_id,
+            "monitor_step": self.monitor_step,
+            "last_monitor_at": self.last_monitor_at,
+            "last_usage": self.last_usage,
+            "underutil_since": self.underutil_since,
+            "telemetry": self.telemetry,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -118,6 +145,7 @@ class ColabPoolScaler:
         self.logger = logger
         self.state = ScalerState(config.state_path)
         self.state.load()
+        self.monitor = PoolMonitor(api_client, config, self.state, clock=self._clock)
         self.last_actions: list[ScalerAction] = []
         self.driver.set_scaler(self)
 
@@ -186,6 +214,21 @@ class ColabPoolScaler:
                 planned_down,
             )
         )
+        if self.config.enable_monitor and not self.dry_run and self._monitor_due(self._clock()):
+            monitor_now = self._clock()
+            self.state.last_monitor_at = monitor_now
+            usage = self._fetch_usage(monitor_now)
+            try:
+                self.monitor.report(
+                    sessions=sessions,
+                    managed=managed,
+                    external=external,
+                    queues=queues,
+                    now=monitor_now,
+                    usage=usage,
+                )
+            except Exception as exc:
+                self.logger.warning("pool monitor failed: %s", redact(str(exc)))
         if not self.dry_run:
             self.state.save()
         self.last_actions = actions
@@ -519,10 +562,13 @@ class ColabPoolScaler:
         )
         if self.dry_run:
             return [ScalerAction("WOULD_SPIN_UP", queue=queue_name, detail=detail)]
-        self._mark_lane_attempt(lane, check_at)
         tiers = self.config.queue_tier_fallback.get(queue_name, self.config.tier_fallback)
+        tiers, guard = self._apply_balance_guard(queue_name, list(tiers))
+        if guard is not None:
+            return [guard]
+        self._mark_lane_attempt(lane, check_at)
         resource = {
-            "tier_fallback": list(tiers),
+            "tier_fallback": tiers,
             "tier_queues": dict(self.config.tier_queues),
             "queues": list(self.config.queues),
             "resource_name": self.config.resource_name,
@@ -728,6 +774,66 @@ class ColabPoolScaler:
         record["last_spin_attempt_at"] = now
         record["consecutive_alloc_failures"] = 0
         record["last_attempt_transient"] = False
+
+    def _apply_balance_guard(
+        self,
+        queue_name: str,
+        tiers: list[str],
+    ) -> tuple[list[str], ScalerAction | None]:
+        """Low CU balance: block all spin-ups, or only the high-cost tiers."""
+        usage = self.state.last_usage
+        if not usage:
+            return tiers, None
+        balance = float(usage.get("balance") or 0.0)
+        floor = float(self.config.min_cu_balance)
+        if floor > 0 and balance < floor:
+            return [], ScalerAction(
+                "SKIP_LOW_BALANCE",
+                queue=queue_name,
+                detail=f"balance {balance:.2f} CU is below min_cu_balance {floor:.2f}",
+            )
+        high_floor = float(self.config.high_tier_min_cu_balance)
+        if high_floor > 0 and balance < high_floor:
+            kept = [tier for tier in tiers if str(tier).upper() not in _HIGH_COST_TIERS]
+            dropped = [tier for tier in tiers if str(tier).upper() in _HIGH_COST_TIERS]
+            if not kept:
+                return [], ScalerAction(
+                    "SKIP_LOW_BALANCE",
+                    queue=queue_name,
+                    detail=(
+                        f"balance {balance:.2f} CU is below high_tier_min_cu_balance "
+                        f"{high_floor:.2f} and no low-cost tier remains"
+                    ),
+                )
+            if dropped:
+                self.logger.info(
+                    "balance %.2f CU below high-tier floor %.2f; skipping tiers %s",
+                    balance,
+                    high_floor,
+                    ",".join(dropped),
+                )
+            return kept, None
+        return tiers, None
+
+    def _monitor_due(self, now: float) -> bool:
+        last = self.state.last_monitor_at
+        if last is None:
+            return True
+        return now - float(last) >= self.config.monitor_interval_seconds
+
+    def _fetch_usage(self, now: float) -> ColabUsage | None:
+        try:
+            usage = self.driver.cli.get_usage()
+        except Exception as exc:
+            self.logger.warning("colab usage fetch failed: %s", redact(str(exc)))
+            return None
+        self.state.last_usage = {
+            "balance": float(usage.balance),
+            "usage_rate": float(usage.usage_rate),
+            "active_assignments": int(usage.active_assignments),
+            "fetched_at": now,
+        }
+        return usage
 
     def _lane_cooldown_remaining(self, lane: str, now: float) -> float:
         record = self.state.lane_backoff.get(lane) or {}

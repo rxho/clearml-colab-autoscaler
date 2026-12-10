@@ -144,6 +144,11 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.max_account_l4 == 2
     assert config.max_alloc_backoff_seconds == 120
     assert config.upgrade_stop_grace_seconds == 240
+    assert config.enable_monitor is True
+    assert config.min_cu_balance == 0
+    assert config.high_tier_min_cu_balance == 0
+    assert config.tier_tdp_watts["L4"] == 72
+    assert config.tier_cu_per_hour["H100"] == 18
 
 
 def test_env_overrides_yaml(tmp_path: Path) -> None:
@@ -1157,6 +1162,105 @@ def test_backoff_is_capped_by_max_alloc_backoff_seconds(tmp_path: Path) -> None:
     assert "SPIN_UP" in _kinds(scaler)
     assert "SKIP_COOLDOWN" not in _kinds(scaler)
     cli.create_session.assert_called()
+
+
+def test_low_balance_guard_blocks_spin_up_and_high_tier_guard_preserves_mid_low(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        queues=queues,
+        min_cu_balance=100.0,
+        enable_monitor=False,
+    )
+    scaler.state.last_usage = {
+        "balance": 50.0,
+        "usage_rate": 6.0,
+        "active_assignments": 1,
+        "fetched_at": clock.t,
+    }
+    scaler.tick()
+    assert "SKIP_LOW_BALANCE" in _kinds(scaler)
+    cli.create_session.assert_not_called()
+
+    clock2 = Clock()
+    api_queues = [
+        _queue("gpu-high-p1", [_entry(clock2, "task-high", 40)]),
+        _queue("gpu-mid-p1", [_entry(clock2, "task-mid", 40)]),
+    ]
+    scaler2, cli2, _api2 = make_scaler(
+        tmp_path / "high",
+        clock2,
+        queues=api_queues,
+        high_tier_min_cu_balance=100.0,
+        max_workers=2,
+        enable_monitor=False,
+    )
+    scaler2.config.queues = ["gpu-high-p1", "gpu-mid-p1"]
+    scaler2.config.queue_tier_fallback = {
+        "gpu-high-p1": ["G4", "A100", "H100"],
+        "gpu-mid-p1": ["L4"],
+    }
+    scaler2.state.last_usage = {
+        "balance": 50.0,
+        "usage_rate": 6.0,
+        "active_assignments": 1,
+        "fetched_at": clock2.t,
+    }
+    scaler2.tick()
+    assert _kinds(scaler2).count("SKIP_LOW_BALANCE") == 1
+    assert "SPIN_UP" in _kinds(scaler2)
+    assert cli2.create_session.call_args.args[1] == "L4"
+
+    clock3 = Clock()
+    api_queues3 = [_queue("colab-p0", [_entry(clock3, "task-1", 30)])]
+    scaler3, cli3, _api3 = make_scaler(
+        tmp_path / "mixed",
+        clock3,
+        queues=api_queues3,
+        high_tier_min_cu_balance=100.0,
+        enable_monitor=False,
+    )
+    scaler3.config.queue_tier_fallback = {"colab-p0": ["G4", "L4"]}
+    scaler3.state.last_usage = {
+        "balance": 50.0,
+        "usage_rate": 6.0,
+        "active_assignments": 1,
+        "fetched_at": clock3.t,
+    }
+    scaler3.tick()
+    assert "SPIN_UP" in _kinds(scaler3)
+    assert cli3.create_session.call_args.args[1] == "L4"
+
+
+def test_monitor_survives_legacy_state_and_usage_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = Clock()
+    (tmp_path / "state.json").write_text(
+        '{"consecutive_alloc_failures": 2, "sessions": {}}',
+        encoding="utf-8",
+    )
+    queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
+    scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues, enable_monitor=True)
+    assert scaler.state.monitor_task_id is None
+    assert scaler.state.monitor_step == 0
+    assert scaler.state.last_usage is None
+    assert scaler.state.underutil_since == {}
+    assert scaler.state.telemetry == {}
+
+    cli.get_usage.side_effect = ColabTransientError("SSLEOFError")
+    caplog.set_level(logging.WARNING, logger="clearml_colab_autoscaler")
+    actions = scaler.tick()
+    assert "SPIN_UP" in [action.kind for action in actions]
+    assert scaler.state.last_usage is None
+    assert scaler.state.last_monitor_at == clock.t
+    assert "colab usage fetch failed" in caplog.text
+    assert scaler.state.telemetry.get("pool") is not None
 
 
 def test_transient_ssl_error_on_create_does_not_escalate_backoff(tmp_path: Path) -> None:

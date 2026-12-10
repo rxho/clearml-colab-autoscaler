@@ -90,6 +90,13 @@ class ColabSession:
     variant: str
 
 
+@dataclass(frozen=True)
+class ColabUsage:
+    balance: float
+    usage_rate: float
+    active_assignments: int
+
+
 def parse_sessions(text: str) -> list[ColabSession]:
     """Parse ``colab sessions`` output, ignoring banners and blank lines."""
     sessions: list[ColabSession] = []
@@ -110,6 +117,30 @@ def parse_sessions(text: str) -> list[ColabSession]:
             )
         )
     return sessions
+
+
+_USAGE_BALANCE_RE = re.compile(
+    r"current\s+balance:\s*([0-9]+(?:\.[0-9]+)?)\s+compute\s+units",
+    re.IGNORECASE,
+)
+_USAGE_RATE_RE = re.compile(r"usage\s+rate:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*hr", re.IGNORECASE)
+_USAGE_ASSIGNMENTS_RE = re.compile(r"active\s+assignments:\s*([0-9]+)", re.IGNORECASE)
+
+
+def parse_usage(stdout: str) -> ColabUsage:
+    """Parse ``colab usage`` output; a missing field is transient, never zero."""
+    balance = _USAGE_BALANCE_RE.search(stdout)
+    rate = _USAGE_RATE_RE.search(stdout)
+    assignments = _USAGE_ASSIGNMENTS_RE.search(stdout)
+    found = (("balance", balance), ("usage rate", rate), ("assignments", assignments))
+    missing = [name for name, match in found if match is None]
+    if missing:
+        raise ColabTransientError(f"colab usage output missing {', '.join(missing)}")
+    return ColabUsage(
+        balance=float(balance.group(1)),
+        usage_rate=float(rate.group(1)),
+        active_assignments=int(assignments.group(1)),
+    )
 
 
 def _is_allocation_failure(text: str) -> bool:
@@ -163,6 +194,17 @@ class ColabCLI:
             detail = _summarize_error(result.stderr or result.stdout or "colab sessions failed")
             raise ColabTransientError(detail)
         return parse_sessions(result.stdout)
+
+    def get_usage(self, timeout: float = DEFAULT_LIST_TIMEOUT) -> ColabUsage:
+        """Current compute-unit balance and burn rate. Failures are transient."""
+        try:
+            result = self._run(["usage"], timeout=timeout)
+        except ColabTimeoutError as exc:
+            raise ColabTransientError(str(exc)) from exc
+        if result.returncode != 0:
+            detail = _summarize_error(result.stderr or result.stdout or "colab usage failed")
+            raise ColabTransientError(detail)
+        return parse_usage(result.stdout)
 
     def create_session(self, name: str, tier: str, *, high_mem: bool = False) -> CommandResult:
         """Allocate a runtime. There is intentionally no kill timeout.

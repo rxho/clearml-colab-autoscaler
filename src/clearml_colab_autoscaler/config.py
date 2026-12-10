@@ -71,6 +71,18 @@ _FIELD_NAMES = {
     "upgrade_verify_seconds",
     "max_worker_age_hours",
     "poll_interval_seconds",
+    "enable_monitor",
+    "monitor_interval_seconds",
+    "monitor_project",
+    "monitor_task_name",
+    "min_cu_balance",
+    "high_tier_min_cu_balance",
+    "warm_idle_alert_minutes",
+    "underutil_gpu_pct",
+    "underutil_power_pct",
+    "underutil_alert_minutes",
+    "tier_tdp_watts",
+    "tier_cu_per_hour",
     "keepalive_tick_seconds",
     "keepalive_rotate_seconds",
     "keepalive_exec_timeout_seconds",
@@ -140,6 +152,18 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "upgrade_verify_seconds": "upgrade_verify_seconds",
         "max_worker_age_hours": "max_worker_age_hours",
         "poll_interval_seconds": "poll_interval_seconds",
+        "enable_monitor": "enable_monitor",
+        "monitor_interval_seconds": "monitor_interval_seconds",
+        "monitor_project": "monitor_project",
+        "monitor_task_name": "monitor_task_name",
+        "min_cu_balance": "min_cu_balance",
+        "high_tier_min_cu_balance": "high_tier_min_cu_balance",
+        "warm_idle_alert_minutes": "warm_idle_alert_minutes",
+        "underutil_gpu_pct": "underutil_gpu_pct",
+        "underutil_power_pct": "underutil_power_pct",
+        "underutil_alert_minutes": "underutil_alert_minutes",
+        "tier_tdp_watts": "tier_tdp_watts",
+        "tier_cu_per_hour": "tier_cu_per_hour",
         "state_dir": "state_dir",
     },
     "keepalive": {
@@ -188,6 +212,14 @@ def _default_upgrade_from() -> list[str]:
 
 def _default_upgrade_to() -> list[str]:
     return ["L4"]
+
+
+def _default_tier_tdp() -> dict[str, float]:
+    return {"T4": 70.0, "L4": 72.0, "G4": 300.0, "A100": 400.0, "H100": 700.0}
+
+
+def _default_tier_cu() -> dict[str, float]:
+    return {"T4": 1.32, "L4": 2.73, "G4": 7.5, "A100": 12.0, "H100": 18.0}
 
 
 @dataclass
@@ -249,6 +281,19 @@ class ScalerConfig:
     max_worker_age_hours: float = 16.0
     poll_interval_seconds: float = 15.0
 
+    enable_monitor: bool = True
+    monitor_interval_seconds: float = 300.0
+    monitor_project: str = "DevOps"
+    monitor_task_name: str = "Colab Pool Monitor"
+    min_cu_balance: float = 0.0
+    high_tier_min_cu_balance: float = 0.0
+    warm_idle_alert_minutes: float = 15.0
+    underutil_gpu_pct: float = 40.0
+    underutil_power_pct: float = 60.0
+    underutil_alert_minutes: float = 15.0
+    tier_tdp_watts: dict[str, float] = field(default_factory=_default_tier_tdp)
+    tier_cu_per_hour: dict[str, float] = field(default_factory=_default_tier_cu)
+
     keepalive_tick_seconds: float = 20.0
     keepalive_rotate_seconds: float = 90.0
     keepalive_exec_timeout_seconds: float = 140.0
@@ -300,7 +345,21 @@ class ScalerConfig:
             self.max_worker_age_hours,
             "preemption_wait_seconds",
             self.preemption_wait_seconds,
+            "monitor_interval_seconds",
+            self.monitor_interval_seconds,
+            "warm_idle_alert_minutes",
+            self.warm_idle_alert_minutes,
+            "underutil_alert_minutes",
+            self.underutil_alert_minutes,
         )
+        if self.min_cu_balance < 0 or self.high_tier_min_cu_balance < 0:
+            raise ConfigError("min_cu_balance and high_tier_min_cu_balance must be >= 0")
+        for label, value in (
+            ("underutil_gpu_pct", self.underutil_gpu_pct),
+            ("underutil_power_pct", self.underutil_power_pct),
+        ):
+            if not 0 <= value <= 100:
+                raise ConfigError(f"{label} must be between 0 and 100")
         try:
             validate_keepalive_timeouts(
                 os_timeout=self.keepalive_os_timeout_seconds,
@@ -321,6 +380,8 @@ class ScalerConfig:
             upper_values=False,
         )
         self.tier_idle_timeout_minutes = _normalize_timeouts(self.tier_idle_timeout_minutes)
+        self.tier_tdp_watts = _normalize_rates(self.tier_tdp_watts, "tier_tdp_watts")
+        self.tier_cu_per_hour = _normalize_rates(self.tier_cu_per_hour, "tier_cu_per_hour")
         self.upgrade_from_tiers = [tier.upper() for tier in self.upgrade_from_tiers]
         self.upgrade_to_tiers = [tier.upper() for tier in self.upgrade_to_tiers]
         _require_name("upgrade_queue", self.upgrade_queue)
@@ -400,6 +461,18 @@ def _normalize_timeouts(raw: Mapping[str, Any]) -> dict[str, float]:
         if timeout < 0:
             raise ConfigError(f"tier_idle_timeout_minutes[{name}] must be >= 0")
         normalized[name] = timeout
+    return normalized
+
+
+def _normalize_rates(raw: Mapping[str, Any], label: str) -> dict[str, float]:
+    normalized: dict[str, float] = {}
+    for key, value in dict(raw or {}).items():
+        name = str(key).strip().upper()
+        _require_name("tier", name)
+        rate = float(value)
+        if rate < 0:
+            raise ConfigError(f"{label}[{name}] must be >= 0")
+        normalized[name] = rate
     return normalized
 
 

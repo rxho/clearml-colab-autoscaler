@@ -12,7 +12,9 @@ from clearml_colab_autoscaler.colab_cli import (
     ColabCLI,
     ColabTimeoutError,
     ColabTransientError,
+    ColabUsage,
     parse_sessions,
+    parse_usage,
 )
 
 SESSIONS = """
@@ -195,6 +197,35 @@ def test_allocation_errors_are_typed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
     with pytest.raises(ColabAllocationError, match="REDACTED|503"):
         ColabCLI().create_session("cml-colab-l4-abc123", "L4")
+
+
+def test_parse_usage_and_get_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = (
+        "[colab] A new version of google-colab-cli is available.\n"
+        "Current balance: 2037.37 compute units\n"
+        "Usage rate: 6.78/hr\n"
+        "Active assignments: 3\n"
+    )
+    usage = parse_usage(text)
+    assert usage == ColabUsage(balance=2037.37, usage_rate=6.78, active_assignments=3)
+
+    coarse = parse_usage(
+        "CURRENT BALANCE: 40 compute units\nUSAGE RATE: 2/HR\nACTIVE ASSIGNMENTS: 0\n"
+    )
+    assert coarse == ColabUsage(balance=40.0, usage_rate=2.0, active_assignments=0)
+
+    with pytest.raises(ColabTransientError, match="usage rate"):
+        parse_usage("Current balance: 12 compute units\n")
+
+    proc = FakeProc(stdout=text, code=0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    assert ColabCLI().get_usage() == usage
+    assert proc.communicate_timeouts == [DEFAULT_LIST_TIMEOUT]
+
+    failed = FakeProc(stderr="colab: usage unavailable", code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: failed)
+    with pytest.raises(ColabTransientError):
+        ColabCLI().get_usage()
 
 
 def test_stop_uses_explicit_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
