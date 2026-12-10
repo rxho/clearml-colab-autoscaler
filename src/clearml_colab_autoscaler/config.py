@@ -244,7 +244,7 @@ class ScalerConfig:
     upgrade_to_tiers: list[str] = field(default_factory=_default_upgrade_to)
     upgrade_probe_interval_seconds: float = 900.0
     upgrade_min_runtime_seconds: float = 120.0
-    upgrade_stop_grace_seconds: float = 120.0
+    upgrade_stop_grace_seconds: float = 240.0
     upgrade_verify_seconds: float = 30.0
     max_worker_age_hours: float = 16.0
     poll_interval_seconds: float = 15.0

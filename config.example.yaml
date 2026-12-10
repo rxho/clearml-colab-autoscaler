@@ -92,6 +92,10 @@ scaler:
   upgrade_tag: migratable
   upgrade_from_tiers: [T4]
   upgrade_to_tiers: [L4]
+  # The clone waits until the source task is stopped AND its worker released it,
+  # so the final checkpoint upload completes. Clones also get the source task's
+  # original pip requirements (org_pip) instead of the agent's resolved dump.
+  upgrade_stop_grace_seconds: 240
   preemption_wait_seconds: 120
   free_worker_grace_seconds: 60
   min_queue_wait_seconds: 15

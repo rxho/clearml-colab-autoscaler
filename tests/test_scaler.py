@@ -143,6 +143,7 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.secret_key == ""
     assert config.max_account_l4 == 2
     assert config.max_alloc_backoff_seconds == 120
+    assert config.upgrade_stop_grace_seconds == 240
 
 
 def test_env_overrides_yaml(tmp_path: Path) -> None:
@@ -780,15 +781,13 @@ def test_gpu_upgrade_reuses_idle_target_and_clones_without_reset(tmp_path: Path)
     api.tasks.clone.assert_not_called()
     cli.create_session.assert_not_called()
 
+    # Stopped status alone is not enough: the worker still holds the task.
     status["old"] = "stopped"
     scaler.tick()
-    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
-    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
-    api.tasks.reset.assert_not_called()
+    api.tasks.clone.assert_not_called()
+    assert scaler.state.migrations[source]["state"] == "STOPPING_SOURCE"
 
-    status["new"] = "in_progress"
     source_worker.task = None
-    target_worker.task = NS(id="new-task")
     listed = [_session(source, "T4"), _session(target, "L4")]
 
     def list_sessions() -> list[ColabSession]:
@@ -797,6 +796,14 @@ def test_gpu_upgrade_reuses_idle_target_and_clones_without_reset(tmp_path: Path)
         return listed
 
     cli.list_sessions.side_effect = list_sessions
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+    api.tasks.reset.assert_not_called()
+    cli.stop_session.assert_not_called()
+
+    status["new"] = "in_progress"
+    target_worker.task = NS(id="new-task")
     scaler.tick()
     cli.stop_session.assert_called()
     assert cli.stop_session.call_args.args[0] == source
@@ -874,12 +881,10 @@ def test_external_worker_upgrade_reaches_cutover(tmp_path: Path) -> None:
 
     status["old"] = "stopped"
     scaler.tick()
-    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
-    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+    api.tasks.clone.assert_not_called()
+    assert scaler.state.migrations[source]["state"] == "STOPPING_SOURCE"
 
-    status["new"] = "in_progress"
     source_worker.task = None
-    external.task = NS(id="new-task")
     listed = [_session(source, "T4")]
 
     def list_sessions() -> list[ColabSession]:
@@ -888,6 +893,13 @@ def test_external_worker_upgrade_reaches_cutover(tmp_path: Path) -> None:
         return listed
 
     cli.list_sessions.side_effect = list_sessions
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+    cli.stop_session.assert_not_called()
+
+    status["new"] = "in_progress"
+    external.task = NS(id="new-task")
     scaler.tick()
     assert "UPGRADE_CUTOVER" in _kinds(scaler)
     cli.stop_session.assert_called()
@@ -1159,6 +1171,169 @@ def test_transient_ssl_error_on_create_does_not_escalate_backoff(tmp_path: Path)
     assert record["consecutive_alloc_failures"] == 0
     assert record["last_attempt_transient"] is True
     assert scaler._lane_cooldown_remaining(lane, clock.t) == scaler.config.spin_up_cooldown_seconds
+
+
+def test_upgrade_clone_restores_org_pip_and_logs_parent_artifacts(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    target = "cml-colab-l4-dst001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    target_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{target}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    org_pip = "torch==2.0\nnumpy<2\npandas\nscipy\npyyaml"
+    agent_pip = "\n".join(f"dbus-python=={index}.0" for index in range(500))
+    status = {"old": "in_progress", "new": "queued"}
+    scaler, cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4"), _session(target, "L4")],
+        workers=[source_worker, target_worker],
+        queues=[_queue("gpu-upgrade"), _queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+
+    def get_by_id(task: str) -> NS:
+        if task == "new-task":
+            return NS(id=task, tags=["migratable"], status=status["new"])
+        return NS(
+            id=task,
+            tags=["migratable"],
+            status=status["old"],
+            script=NS(requirements=NS(org_pip=org_pip, pip=agent_pip)),
+            execution=NS(artifacts=[NS(key="latest_checkpoint")]),
+        )
+
+    api.tasks.get_by_id.side_effect = get_by_id
+    api.tasks.clone.return_value = NS(id="new-task")
+    caplog.set_level(logging.INFO, logger="clearml_colab_autoscaler")
+    scaler.tick()
+    api.tasks.stop.assert_called_once_with(task="old-task", status_reason="Upgrading GPU tier")
+
+    status["old"] = "stopped"
+    source_worker.task = None
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.set_requirements.assert_called_once_with(
+        task="new-task",
+        requirements={"pip": org_pip, "org_pip": org_pip},
+    )
+    set_index = next(
+        index
+        for index, entry in enumerate(api.mock_calls)
+        if entry[0] == "tasks.set_requirements"
+    )
+    enqueue_index = next(
+        index for index, entry in enumerate(api.mock_calls) if entry[0] == "tasks.enqueue"
+    )
+    assert set_index < enqueue_index
+    assert agent_pip not in str(api.tasks.set_requirements.call_args)
+    assert "UPGRADE_ENQUEUED" in _kinds(scaler)
+    assert scaler.state.migrations[source]["parent_artifacts"] == ["latest_checkpoint"]
+    assert "restored 5 original pip requirement lines on upgraded task new-task" in caplog.text
+    assert "parent task old-task artifacts: latest_checkpoint" in caplog.text
+
+
+def test_upgrade_waits_until_source_worker_releases_task_even_if_stopped(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    target = "cml-colab-l4-dst001"
+    source_worker = _worker(clock, worker_id=f"cml-colab:gpu:T4:{source}", task=NS(id="old-task"))
+    target_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{target}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    status = {"old": "in_progress", "new": "queued"}
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(source, "T4"), _session(target, "L4")],
+        workers=[source_worker, target_worker],
+        queues=[_queue("gpu-upgrade"), _queue("gpu-low-p0")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.task_observations[source] = {
+        "task_id": "old-task",
+        "task_started_at": clock.t - 300,
+    }
+
+    def get_by_id(task: str) -> NS:
+        current = status["new"] if task == "new-task" else status["old"]
+        return NS(id=task, tags=["migratable"], status=current)
+
+    api.tasks.get_by_id.side_effect = get_by_id
+    api.tasks.clone.return_value = NS(id="new-task")
+    scaler.tick()
+    api.tasks.stop.assert_called_once()
+
+    status["old"] = "stopped"
+    scaler.tick()
+    api.tasks.clone.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+    assert scaler.state.migrations[source]["state"] == "STOPPING_SOURCE"
+
+    source_worker.task = None
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.enqueue.assert_called_once_with(task="new-task", queue_name="gpu-upgrade")
+
+
+def test_upgrade_logs_warning_when_parent_has_no_artifacts(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = Clock()
+    source = "cml-colab-t4-src001"
+    target = "cml-colab-l4-dst001"
+    target_worker = _worker(
+        clock,
+        worker_id=f"cml-colab:gpu:L4:{target}",
+        queues=[NS(name="gpu-upgrade")],
+    )
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(target, "L4")],
+        workers=[target_worker],
+        queues=[_queue("gpu-upgrade")],
+        enable_gpu_upgrade=True,
+    )
+    scaler.state.migrations[source] = {
+        "state": "STOPPING_SOURCE",
+        "source_session": source,
+        "old_task_id": "old-task",
+        "target_session": target,
+        "new_task_id": None,
+        "started_at": clock.t,
+        "stop_requested_at": clock.t,
+    }
+    api.tasks.get_by_id.return_value = NS(
+        id="old-task",
+        status="stopped",
+        tags=["migratable"],
+        script=NS(requirements={}),
+        execution=NS(artifacts=[]),
+    )
+    api.tasks.clone.return_value = NS(id="new-task")
+    caplog.set_level(logging.WARNING, logger="clearml_colab_autoscaler")
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="old-task", new_task_parent="old-task")
+    api.tasks.set_requirements.assert_not_called()
+    assert "UPGRADE_ENQUEUED" in _kinds(scaler)
+    assert scaler.state.migrations[source]["parent_artifacts"] == []
+    assert "stopped without artifacts" in caplog.text
 
 
 def test_slow_spin_up_records_post_call_cooldown_timestamp(tmp_path: Path) -> None:

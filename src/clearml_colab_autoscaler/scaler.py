@@ -1060,7 +1060,7 @@ class ColabPoolScaler:
         if state == "WAITING_TARGET_ONLINE":
             return self._wait_for_upgrade_target(key, record, managed, now)
         if state == "STOPPING_SOURCE":
-            return self._poll_source_stop(key, record, now)
+            return self._poll_source_stop(key, record, managed, now)
         if state == "CLONED_ENQUEUED":
             return self._clone_and_enqueue(key, record)
         if state == "VERIFYING_TARGET":
@@ -1111,7 +1111,13 @@ class ColabPoolScaler:
             ]
         return []
 
-    def _poll_source_stop(self, key: str, record: dict[str, Any], now: float) -> list[ScalerAction]:
+    def _poll_source_stop(
+        self,
+        key: str,
+        record: dict[str, Any],
+        managed: list[Any],
+        now: float,
+    ) -> list[ScalerAction]:
         task_id = str(record["old_task_id"])
         status = self._task_status(task_id)
         if status == "completed":
@@ -1123,19 +1129,56 @@ class ColabPoolScaler:
                     detail="source task completed",
                 )
             ]
-        if status == "stopped":
+        # A stopped status alone is not enough: the worker must have released
+        # the task too, so a final checkpoint upload is never truncated.
+        source_still_busy = self._source_worker_running(managed, record, task_id)
+        if status == "stopped" and not source_still_busy:
+            source_task = self._fetch_task(task_id)
+            record["parent_artifacts"] = self._parent_artifact_names(source_task, task_id)
             record["state"] = "CLONED_ENQUEUED"
-            return self._clone_and_enqueue(key, record)
+            return self._clone_and_enqueue(key, record, source_task)
         requested = float(record.get("stop_requested_at") or now)
         if now - requested > self.config.upgrade_stop_grace_seconds:
             self._abandon_migration(key, "source task did not stop before grace")
             return [ScalerAction("UPGRADE_ABORTED", task_id=task_id, detail="stop grace elapsed")]
         return []
 
-    def _clone_and_enqueue(self, key: str, record: dict[str, Any]) -> list[ScalerAction]:
+    def _source_worker_running(
+        self,
+        managed: list[Any],
+        record: dict[str, Any],
+        task_id: str,
+    ) -> bool:
+        source = str(record.get("source_session") or "")
+        for worker in managed:
+            if self._session_of(worker) == source and _task_id(worker) == task_id:
+                return True
+        return False
+
+    def _parent_artifact_names(self, source_task: Any, task_id: str) -> list[str]:
+        execution = _get(source_task, "execution")
+        names = _artifact_keys(_get(execution, "artifacts"))
+        if names:
+            self.logger.info("parent task %s artifacts: %s", task_id, ", ".join(names))
+        else:
+            self.logger.warning(
+                "parent task %s stopped without artifacts; the clone may not resume training",
+                task_id,
+            )
+        return names
+
+    def _clone_and_enqueue(
+        self,
+        key: str,
+        record: dict[str, Any],
+        source_task: Any = None,
+    ) -> list[ScalerAction]:
         old_task = str(record["old_task_id"])
+        if source_task is None:
+            source_task = self._fetch_task(old_task)
         cloned = self.api_client.tasks.clone(task=old_task, new_task_parent=old_task)
         new_task = _clone_task_id(cloned)
+        self._restore_org_pip(new_task, source_task)
         self.api_client.tasks.enqueue(task=new_task, queue_name=self.config.upgrade_queue)
         record["new_task_id"] = new_task
         record["state"] = "VERIFYING_TARGET"
@@ -1267,7 +1310,7 @@ class ColabPoolScaler:
                 return worker
         return None
 
-    def _task_status(self, task_id: str) -> str:
+    def _fetch_task(self, task_id: str) -> Any:
         try:
             response = self.api_client.tasks.get_by_id(task=task_id)
         except TypeError:
@@ -1276,7 +1319,38 @@ class ColabPoolScaler:
         inner = _get(response, "task")
         if inner is not None and not isinstance(inner, str):
             task = inner
-        return str(_get(task, "status") or "").lower()
+        return task
+
+    def _task_status(self, task_id: str) -> str:
+        return str(_get(self._fetch_task(task_id), "status") or "").lower()
+
+    def _restore_org_pip(self, new_task: str, source_task: Any) -> None:
+        """Cross-worker clones inherit the agent's resolved pip dump; restore org_pip."""
+        try:
+            org_pip = _org_pip_requirements(source_task)
+            if not org_pip:
+                return
+            requirements = {"pip": org_pip, "org_pip": org_pip}
+            setter = getattr(self.api_client.tasks, "set_requirements", None)
+            if callable(setter):
+                setter(task=new_task, requirements=requirements)
+            else:
+                editor = getattr(self.api_client.tasks, "edit", None)
+                if not callable(editor):
+                    return
+                editor(task=new_task, script={"requirements": requirements})
+            lines = len([line for line in org_pip.splitlines() if line.strip()])
+            self.logger.info(
+                "restored %d original pip requirement lines on upgraded task %s",
+                lines,
+                new_task,
+            )
+        except Exception as exc:
+            self.logger.warning(
+                "could not restore original pip requirements on %s: %s",
+                new_task,
+                redact(str(exc)),
+            )
 
     def _clear_booting(self, managed: list[Any]) -> None:
         for worker in managed:
@@ -1445,6 +1519,38 @@ def _clone_task_id(response: Any) -> str:
         if nested:
             return str(nested)
     raise RuntimeError("clone did not return a task id")
+
+
+def _org_pip_requirements(source_task: Any) -> str:
+    """The user-declared pip lines the agent parks in requirements.org_pip."""
+    script = _get(source_task, "script")
+    requirements = _get(script, "requirements")
+    if requirements is None:
+        return ""
+    if isinstance(requirements, dict):
+        org_pip = requirements.get("org_pip")
+    else:
+        org_pip = _get(requirements, "org_pip")
+    if org_pip is None:
+        return ""
+    if isinstance(org_pip, (list, tuple)):
+        text = "\n".join(str(line) for line in org_pip)
+    else:
+        text = str(org_pip)
+    return text.strip()
+
+
+def _artifact_keys(artifacts: Any) -> list[str]:
+    names: list[str] = []
+    if isinstance(artifacts, dict):
+        for name, value in artifacts.items():
+            names.append(str(_get(value, "key") or name))
+    elif isinstance(artifacts, (list, tuple)):
+        for item in artifacts:
+            key = _get(item, "key")
+            if key:
+                names.append(str(key))
+    return names
 
 
 def as_timestamp(value: Any) -> float | None:
