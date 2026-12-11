@@ -18,6 +18,7 @@ COPY src ./src
 RUN uv sync --no-dev --no-editable \
     && rm -rf /root/.cache/uv \
     && clearml-colab-autoscaler --help >/dev/null \
+    && clearml-colab-prefetch --help >/dev/null \
     && colab --help >/dev/null
 
 LABEL org.opencontainers.image.source="https://github.com/rxho/clearml-colab-autoscaler" \

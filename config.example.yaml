@@ -127,6 +127,27 @@ scaler:
   tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 12.35, A100: 12, H100: 18}
   state_dir: /var/lib/clearml-colab-autoscaler
 
+# Declarative dataset hydration: bootstrap installs clearml-colab-prefetch and
+# passes these settings to workers so tasks calling ensure_datasets() inherit
+# them. Resident machines should list existing dataset locations in local_map /
+# local_search_dirs: those are symlinked into place with zero downloads and are
+# never evicted. The disk guard refuses downloads below the waterline instead
+# of crashing with ENOSPC.
+data_cache:
+  enable_prefetch: false
+  cache_root: /content/clearml_data_cache
+  mount_root: /data
+  min_free_gb: 25
+  min_free_pct: 15
+  max_cache_gb: 0
+  connections: 16
+  poll_interval_seconds: 15
+  lookahead: 3
+  package_spec: "git+https://github.com/rxho/clearml-colab-autoscaler.git"
+  install_aria2: true
+  local_map: {}
+  local_search_dirs: []
+
 keepalive:
   # Invariant: os_timeout > exec_timeout > rotate_seconds + tick_seconds.
   tick_seconds: 20

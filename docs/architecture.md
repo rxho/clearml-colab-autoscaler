@@ -205,3 +205,15 @@ Contributors can check the project locally. Tests mock `colab` and the ClearML A
    - `--dry-run --once` CLI path executes cleanly without side effects.
 3. `uv run ruff check src tests` passes with 0 warnings or errors.
 4. Do not run `colab new` or `colab stop` against a live account while developing. Keep `CUDA_VISIBLE_DEVICES` empty when running the test suite so it does not claim a local GPU.
+
+## Declarative dataset hydration (v0.4.0)
+
+Tasks declare datasets once with `declare_datasets(task, specs)`, which validates keys (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`), allows only `http(s)` URLs, and publishes a clean YAML `datasets` configuration object. At runtime the training script calls `ensure_datasets(task)` and receives `{key: mount_path}` with every dataset in place.
+
+Lookup priority per key: (1) an explicit `local_map` entry, (2) auto-discovery in `local_search_dirs`, (3) a managed cache hit under `<cache_root>/ready/<key>` — each symlinked into place with zero HTTP requests and zero disk copies; (4) only then a download under a per-key `flock`, coalesced with any concurrent prefetch. Managed LRU eviction never touches paths referenced by `local_map` or `local_search_dirs`, skips keys with live pins (`pins/<key>.<pid>.pin`, dead PIDs are garbage-collected), actively held locks, and `protected_keys` (the datasets declared by the worker's currently running task).
+
+Before any download a hard disk-waterline guard checks `shutil.disk_usage(cache_root)`: `free >= max(min_free_gb GiB, total * min_free_pct / 100) + estimated`. The background prefetcher (`mode="prefetch"`, defaults 25 GB / 15%) logs `SKIP_PREFETCH_LOW_DISK` and downloads nothing; foreground `ensure_datasets` (`mode="hydrate"`, defaults 5 GB / 5%) raises `InsufficientDiskSpaceError` instead of dying with `ENOSPC`.
+
+Downloads are parallel: `aria2c` when available, otherwise a stdlib HTTP range downloader that probes with `GET Range: bytes=0-0` (presigned GET URLs often 403 on `HEAD`), fetches disjoint byte ranges concurrently into a preallocated file when the server returns 206 and the file is at least 8 MiB, and streams the reused 200 body otherwise. Archives land in `<cache_root>/staging/`, are extracted with tar-slip/zip-slip member validation (absolute paths, `..`, escaping links rejected; tar uses `filter="data"`), deleted immediately after extraction, sha256-verified when declared, and only then atomically promoted into `ready/`. Fingerprints hash the normalized URL (query and fragment stripped), so refreshed presigned URLs hit the cache with zero re-download, and presigned tokens never appear in logs or `.ready.json`.
+
+The optional background daemon (`data_cache.enable_prefetch`, default off; CLI `clearml-colab-prefetch`) watches the worker's queues, reads pending tasks' `datasets` configs up to `lookahead` entries, and hydrates them while the current job still runs. It is launched by the VM bootstrap as a non-fatal companion process and receives `CLEARML_DATA_CACHE_ROOT`, `CLEARML_DATA_MOUNT_ROOT`, and optional local-map/search-dir env vars so every task inherits identical cache settings.

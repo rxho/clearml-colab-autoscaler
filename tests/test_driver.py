@@ -14,7 +14,12 @@ from clearml_colab_autoscaler.colab_cli import (
     ColabTransientError,
     CommandResult,
 )
-from clearml_colab_autoscaler.driver import ColabDriver
+from clearml_colab_autoscaler.driver import (
+    ColabDriver,
+    _daemon_launch,
+    _prefetch_daemon_launch,
+    render_bootstrap_script,
+)
 
 QUEUES = ["colab-p0", "colab-p1", "colab-p2"]
 
@@ -404,3 +409,136 @@ def test_daemon_queues_follow_the_assigned_tier_not_the_request() -> None:
     assert "gpu-mid" not in script
     assert "gpu-upgrade" not in script
     assert "gpu-high" not in script
+
+
+def test_bootstrap_prefetch_off_by_default_and_on_when_enabled() -> None:
+    from clearml_colab_autoscaler.config import ScalerConfig
+
+    off = ColabDriver.from_scaler_config(ScalerConfig())
+    assert off.enable_data_prefetch is False
+    plain = render_bootstrap_script(
+        conf_text="api {}",
+        extra_bash="",
+        launch_bash=_daemon_launch("w", "s", ["q0"]),
+        metadata={},
+    )
+    assert "clearml-colab-prefetch" not in plain
+
+    enabled = ColabDriver.from_scaler_config(
+        ScalerConfig(
+            enable_data_prefetch=True,
+            data_cache_root="/content/cache",
+            data_mount_root="/data",
+            data_local_map={"keepme": "/mnt/datasets/keepme"},
+            data_local_search_dirs=["/mnt/scratch"],
+        )
+    )
+    script = render_bootstrap_script(
+        conf_text="api {}",
+        extra_bash="",
+        launch_bash=_daemon_launch(
+            "w",
+            "s",
+            ["q0"],
+            data_env=enabled._data_env(),
+        ),
+        metadata={},
+        prefetch={
+            "package_spec": enabled.data_prefetch_package_spec,
+            "install_aria2": True,
+            "launch": _prefetch_daemon_launch(
+                ["q0"],
+                cache_root=enabled.data_cache_root,
+                mount_root=enabled.data_mount_root,
+                min_free_gb=enabled.data_min_free_gb,
+                min_free_pct=enabled.data_min_free_pct,
+                max_cache_gb=0.0,
+                connections=16,
+                poll_interval=15.0,
+                lookahead=3,
+                use_aria2=True,
+                data_env=enabled._data_env(),
+            ),
+        },
+    )
+    assert "import clearml_colab_autoscaler" in script
+    assert "aria2" in script
+    assert "clearml-colab-prefetch" in script
+    assert "/content/clearml_prefetch.pid" in script
+    # The prefetch daemon is best-effort: its block never exits non-zero.
+    prefetch_block = script.split("clearml-colab-prefetch failed to start")[1]
+    assert "exit 1" not in prefetch_block
+    launch = _daemon_launch("w", "s", ["q0"], data_env=enabled._data_env())
+    assert "CLEARML_DATA_CACHE_ROOT=/content/cache" in launch
+    assert "CLEARML_DATA_MOUNT_ROOT=/data" in launch
+    assert "CLEARML_DATA_LOCAL_MAP=" in launch
+    assert "CLEARML_DATA_SEARCH_DIRS=/mnt/scratch" in launch
+
+
+def test_daemon_launch_without_data_env_matches_legacy_output() -> None:
+    launch = _daemon_launch("cml-colab:gpu:L4:s", "s", ["q0", "q1"])
+    assert "CLEARML_WORKER_ID=cml-colab:gpu:L4:s" in launch
+    assert "clearml-agent --config-file /root/clearml.conf daemon" in launch
+    assert "--queue q0 q1 --foreground" in launch
+
+
+def test_prefetch_daemon_launch_carries_worker_id() -> None:
+    launch = _prefetch_daemon_launch(
+        ["q0"],
+        cache_root="/content/cache",
+        mount_root="/data",
+        min_free_gb=25.0,
+        min_free_pct=15.0,
+        max_cache_gb=0.0,
+        connections=16,
+        poll_interval=15.0,
+        lookahead=3,
+        use_aria2=True,
+        data_env={"CLEARML_DATA_CACHE_ROOT": "/content/cache"},
+        worker_id="cml-colab:gpu:L4:s",
+    )
+    assert "--worker-id cml-colab:gpu:L4:s" in launch
+    assert "CLEARML_WORKER_ID=cml-colab:gpu:L4:s" in launch
+    assert "CLEARML_DATA_CACHE_ROOT=/content/cache" in launch
+
+
+def test_prefetch_package_install_is_non_fatal() -> None:
+    script = render_bootstrap_script(
+        conf_text="api {}",
+        extra_bash="",
+        launch_bash="true",
+        metadata={},
+        prefetch={
+            "package_spec": "git+https://github.com/rxho/clearml-colab-autoscaler.git",
+            "install_aria2": True,
+            "launch": "true",
+        },
+    )
+    start = script.index("import clearml_colab_autoscaler'])")
+    end = script.index("command -v aria2c")
+    package_block = script[start:end]
+    # A transient registry failure must not kill the freshly acquired VM.
+    assert "check_call" not in package_block
+    assert "subprocess.call" in package_block
+    assert "warning: prefetch package install failed" in package_block
+
+
+def test_prefetch_daemon_launch_carries_config_file() -> None:
+    from clearml_colab_autoscaler.driver import _prefetch_daemon_launch
+
+    cmd = _prefetch_daemon_launch(
+        ["gpu-mid-p0"],
+        worker_id="cml-colab:gpu:L4:cml-colab-l4-123456",
+        cache_root="/content/clearml_data_cache",
+        mount_root="/data",
+        min_free_gb=25.0,
+        min_free_pct=15.0,
+        max_cache_gb=0.0,
+        connections=16,
+        poll_interval=15.0,
+        lookahead=3,
+        use_aria2=True,
+        data_env={"CLEARML_DATA_CACHE_ROOT": "/content/clearml_data_cache"},
+    )
+    assert "--config-file /root/clearml.conf" in cmd
+    assert "--worker-id cml-colab:gpu:L4:cml-colab-l4-123456" in cmd

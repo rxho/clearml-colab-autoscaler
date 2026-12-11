@@ -1,6 +1,6 @@
 [project]
 name = "clearml-colab-autoscaler"
-version = "0.3.1"
+version = "0.4.0"
 description = "ClearML CloudDriver plugin and Colab GPU pool autoscaler"
 readme = "README.md"
 license = "MIT"
@@ -25,6 +25,7 @@ Issues = "https://github.com/rxho/clearml-colab-autoscaler/issues"
 
 [project.scripts]
 clearml-colab-autoscaler = "clearml_colab_autoscaler.cli:main"
+clearml-colab-prefetch = "clearml_colab_autoscaler.prefetch:main"
 
 [dependency-groups]
 dev = [

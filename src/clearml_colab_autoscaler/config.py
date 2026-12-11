@@ -83,6 +83,19 @@ _FIELD_NAMES = {
     "underutil_alert_minutes",
     "tier_tdp_watts",
     "tier_cu_per_hour",
+    "enable_data_prefetch",
+    "data_cache_root",
+    "data_mount_root",
+    "data_min_free_gb",
+    "data_min_free_pct",
+    "data_max_cache_gb",
+    "data_download_connections",
+    "data_prefetch_poll_interval_seconds",
+    "data_prefetch_lookahead",
+    "data_prefetch_package_spec",
+    "data_install_aria2",
+    "data_local_map",
+    "data_local_search_dirs",
     "keepalive_tick_seconds",
     "keepalive_rotate_seconds",
     "keepalive_exec_timeout_seconds",
@@ -165,6 +178,21 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "tier_tdp_watts": "tier_tdp_watts",
         "tier_cu_per_hour": "tier_cu_per_hour",
         "state_dir": "state_dir",
+    },
+    "data_cache": {
+        "enable_prefetch": "enable_data_prefetch",
+        "cache_root": "data_cache_root",
+        "mount_root": "data_mount_root",
+        "min_free_gb": "data_min_free_gb",
+        "min_free_pct": "data_min_free_pct",
+        "max_cache_gb": "data_max_cache_gb",
+        "connections": "data_download_connections",
+        "poll_interval_seconds": "data_prefetch_poll_interval_seconds",
+        "lookahead": "data_prefetch_lookahead",
+        "package_spec": "data_prefetch_package_spec",
+        "install_aria2": "data_install_aria2",
+        "local_map": "data_local_map",
+        "local_search_dirs": "data_local_search_dirs",
     },
     "keepalive": {
         "tick_seconds": "keepalive_tick_seconds",
@@ -294,6 +322,20 @@ class ScalerConfig:
     tier_tdp_watts: dict[str, float] = field(default_factory=_default_tier_tdp)
     tier_cu_per_hour: dict[str, float] = field(default_factory=_default_tier_cu)
 
+    enable_data_prefetch: bool = False
+    data_cache_root: str = "/content/clearml_data_cache"
+    data_mount_root: str = "/data"
+    data_min_free_gb: float = 25.0
+    data_min_free_pct: float = 15.0
+    data_max_cache_gb: float = 0.0
+    data_download_connections: int = 16
+    data_prefetch_poll_interval_seconds: float = 15.0
+    data_prefetch_lookahead: int = 3
+    data_prefetch_package_spec: str = "git+https://github.com/rxho/clearml-colab-autoscaler.git"
+    data_install_aria2: bool = True
+    data_local_map: dict[str, str] = field(default_factory=dict)
+    data_local_search_dirs: list[str] = field(default_factory=list)
+
     keepalive_tick_seconds: float = 20.0
     keepalive_rotate_seconds: float = 90.0
     keepalive_exec_timeout_seconds: float = 140.0
@@ -360,6 +402,18 @@ class ScalerConfig:
         ):
             if not 0 <= value <= 100:
                 raise ConfigError(f"{label} must be between 0 and 100")
+        if self.data_min_free_gb < 0:
+            raise ConfigError("data_min_free_gb must be >= 0")
+        if not 0 <= self.data_min_free_pct < 100:
+            raise ConfigError("data_min_free_pct must be in [0, 100)")
+        if self.data_max_cache_gb < 0:
+            raise ConfigError("data_max_cache_gb must be >= 0")
+        if self.data_download_connections < 1:
+            raise ConfigError("data_download_connections must be >= 1")
+        if self.data_prefetch_poll_interval_seconds <= 0:
+            raise ConfigError("data_prefetch_poll_interval_seconds must be > 0")
+        if self.data_prefetch_lookahead < 1:
+            raise ConfigError("data_prefetch_lookahead must be >= 1")
         try:
             validate_keepalive_timeouts(
                 os_timeout=self.keepalive_os_timeout_seconds,

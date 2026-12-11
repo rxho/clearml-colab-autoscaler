@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-v0.3.1: unit-tested and dry-run verified against ClearML Server 2.4+. Adds pool observability: `colab usage` balance and burn-rate curves, idle-burn accounting, GPU utilization/power diagnostics, and optional low-balance fuses (`min_cu_balance`, `high_tier_min_cu_balance`) published to a long-lived ClearML monitor task without `Task.init()`. A shutdown race that could leave a freshly dequeued task stuck `in_progress` is now detected and the task is recovered automatically. See [Architecture](docs/architecture.md).
+v0.4.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds declarative dataset hydration: tasks declare datasets with `declare_datasets` / `ensure_datasets`, an optional queue-overlap prefetch daemon (`clearml-colab-prefetch`) downloads upcoming task datasets in parallel (aria2 or an HTTP range downloader) while the current job runs, resident machines reuse existing copies via `local_map` / `CLEARML_DATA_LOCAL_MAP` with zero downloads, and a hard disk-waterline guard (`min_free_gb` + `min_free_pct`) refuses downloads below the waterline instead of crashing with `ENOSPC`. See [Architecture](docs/architecture.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 
@@ -21,6 +21,8 @@ The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the pub
 - Optional GPU upgrade (`enable_gpu_upgrade`, default off) acquires the larger runtime first, then clones a `migratable` task. It never calls `tasks.reset` and never stops the source until the clone is running.
 - Drains workers at `max_worker_age_hours` (default 15) without killing a running task. The VM stops as soon as it is idle, and any task the worker dequeued during the shutdown race is stopped, reset, and requeued automatically.
 - Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models.
+- Optional dataset prefetch (`data_cache.enable_prefetch`, default off) hydrates datasets of upcoming queued tasks while the current job still runs, with parallel downloads and a hard disk-waterline guard. Resident machines list existing dataset locations in `data_cache.local_map` (or `CLEARML_DATA_LOCAL_MAP`): those are symlinked into place with zero downloads and are never evicted.
+- Datasets are declared once and hydrated in two calls (see the example below). Presigned query strings never reach logs or cache metadata, and refreshed presigned URLs for the same object hit the existing cache.
 - Redacts `proxy-token`, `colab-runtime-proxy-token`, `secret_key`, `CLEARML_API_SECRET_KEY`, and `git_pass` from logs and errors.
 - `SIGINT` / `SIGTERM` stop keepalive threads only. A container restart does not stop running Colab sessions.
 
@@ -30,6 +32,38 @@ Worker ids match ClearML's pattern:
 {workers_prefix}:{resource_name}:{tier}:{session_name}
 cml-colab:gpu:L4:cml-colab-l4-a1b2c3
 ```
+
+## Datasets in two calls
+
+Training code only needs two calls. Declare the datasets once when the task is
+created, then hydrate them at runtime:
+
+```python
+from clearml_colab_autoscaler import declare_datasets, ensure_datasets
+
+# Step 1 (task setup): publish a validated `datasets` config object.
+declare_datasets(task, {
+    "speech_corpus": {
+        "url": "https://storage.example.com/datasets/speech_corpus.tar.gz",
+        "sha256": "<digest>",          # optional; refreshed presigned URLs are fine
+        "size_gb": 6.5,                # optional early disk-guard estimate
+        "strip_components": 1,         # optional, tar/zip only
+    },
+})
+
+# Step 2 (training runtime): hydrate everything and get mount paths.
+mounts = ensure_datasets(task)         # reads the task's `datasets` config
+data_dir = mounts["speech_corpus"]     # e.g. /data/speech_corpus
+```
+
+`ensure_datasets` reuses `local_map` / `CLEARML_DATA_LOCAL_MAP` and
+`CLEARML_DATA_SEARCH_DIRS` copies with zero downloads, hits the managed cache
+on fingerprint match, and otherwise downloads in parallel under a hard
+disk-waterline guard (`CLEARML_DATA_MIN_FREE_GB` / `CLEARML_DATA_MIN_FREE_PCT`,
+defaults 5 GB / 5% in foreground mode). On a resident machine with tight disk,
+set the env vars the worker bootstrap already injects
+(`CLEARML_DATA_CACHE_ROOT`, `CLEARML_DATA_MOUNT_ROOT`) so every process shares
+one cache.
 
 ## Requirements
 

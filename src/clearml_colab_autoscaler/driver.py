@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
@@ -99,21 +100,23 @@ def render_bootstrap_script(
     extra_bash: str,
     launch_bash: str,
     metadata: dict[str, Any],
+    prefetch: dict[str, Any] | None = None,
 ) -> str:
     """Python file executed by ``colab exec -f``. The kernel is not a shell."""
-    payload = {
+    payload: dict[str, Any] = {
         "conf": conf_text,
         "extra_bash": extra_bash,
         "launch": launch_bash,
         "meta": metadata,
     }
-    encoded = json.dumps(payload)
-    return (
+    if prefetch:
+        payload["prefetch"] = prefetch
+    header = (
         "import json\n"
         "import os\n"
         "import subprocess\n"
         "import sys\n"
-        f"PAYLOAD = json.loads({encoded!r})\n"
+        f"PAYLOAD = json.loads({json.dumps(payload)!r})\n"
         "os.makedirs('/root', exist_ok=True)\n"
         "os.makedirs('/content', exist_ok=True)\n"
         "with open('/root/clearml.conf', 'w', encoding='utf-8') as handle:\n"
@@ -126,14 +129,43 @@ def render_bootstrap_script(
         "        sys.executable, '-m', 'pip', 'install', '-q',\n"
         "        '--disable-pip-version-check', 'clearml-agent',\n"
         "    ])\n"
+    )
+    prefetch_setup = ""
+    prefetch_launch = ""
+    if prefetch:
+        prefetch_setup = (
+            "if subprocess.call([sys.executable, '-c', 'import clearml_colab_autoscaler']) != 0:\n"
+            "    if subprocess.call([\n"
+            "        sys.executable, '-m', 'pip', 'install', '-q',\n"
+            "        '--disable-pip-version-check', PAYLOAD['prefetch']['package_spec'],\n"
+            "    ]) != 0:\n"
+            "        print('warning: prefetch package install failed; prefetch disabled',\n"
+            "              flush=True)\n"
+            "if PAYLOAD['prefetch'].get('install_aria2'):\n"
+            "    subprocess.call(['bash', '-lc',\n"
+            "        'command -v aria2c >/dev/null 2>&1 || '\n"
+            "        '(apt-get update -qq && apt-get install -y -qq aria2)'])\n"
+        )
+        prefetch_launch = (
+            "# Companion daemon: a failure here must never fail the bootstrap.\n"
+            "subprocess.call(['bash', '-lc', PAYLOAD['prefetch']['launch']])\n"
+        )
+    footer = (
         "extra = PAYLOAD['extra_bash'].strip()\n"
         "if extra:\n"
         "    subprocess.check_call(['bash', '-lc', extra])\n"
-        "subprocess.check_call(['bash', '-lc', PAYLOAD['launch']])\n"
+        + prefetch_launch
+        + "subprocess.check_call(['bash', '-lc', PAYLOAD['launch']])\n"
     )
+    return header + prefetch_setup + footer
 
 
-def _daemon_launch(worker_id: str, session_name: str, queues: list[str]) -> str:
+def _daemon_launch(
+    worker_id: str,
+    session_name: str,
+    queues: list[str],
+    data_env: dict[str, str] | None = None,
+) -> str:
     """Launch the agent. ``--config-file`` is a top-level clearml-agent flag.
 
     Putting it after ``daemon`` makes clearml-agent  exit 2 with
@@ -143,10 +175,16 @@ def _daemon_launch(worker_id: str, session_name: str, queues: list[str]) -> str:
     quoted_queues = " ".join(shlex.quote(queue) for queue in queues)
     quoted_worker = shlex.quote(worker_id)
     quoted_session = shlex.quote(session_name)
+    env_bits = [
+        f"CLEARML_WORKER_ID={quoted_worker}",
+        f"COLAB_SESSION_NAME={quoted_session}",
+    ]
+    for key, value in sorted((data_env or {}).items()):
+        env_bits.append(f"{key}={shlex.quote(value)}")
     return (
         "nohup env "
-        f"CLEARML_WORKER_ID={quoted_worker} "
-        f"COLAB_SESSION_NAME={quoted_session} "
+        + " ".join(env_bits)
+        + " "
         "clearml-agent --config-file /root/clearml.conf daemon "
         f"--queue {quoted_queues} "
         "--foreground "
@@ -157,6 +195,53 @@ def _daemon_launch(worker_id: str, session_name: str, queues: list[str]) -> str:
         "echo 'clearml-agent exited immediately'; "
         "tail -n 80 /content/clearml_agent.log; "
         "exit 1; "
+        "fi"
+    )
+
+
+def _prefetch_daemon_launch(
+    queues: list[str],
+    *,
+    cache_root: str,
+    mount_root: str,
+    min_free_gb: float,
+    min_free_pct: float,
+    max_cache_gb: float,
+    connections: int,
+    poll_interval: float,
+    lookahead: int,
+    use_aria2: bool,
+    data_env: dict[str, str],
+    worker_id: str = "",
+) -> str:
+    """Non-fatal companion prefetch daemon launched beside the agent."""
+    quoted_queues = " ".join(shlex.quote(queue) for queue in queues)
+    env_values = {"CLEARML_WORKER_ID": worker_id, **data_env}
+    env_prefix = " ".join(
+        f"{key}={shlex.quote(str(value))}" for key, value in env_values.items()
+    )
+    flags = [
+        "--config-file /root/clearml.conf",
+        f"--worker-id {shlex.quote(worker_id)}",
+        f"--queues {quoted_queues}",
+        f"--cache-root {shlex.quote(cache_root)}",
+        f"--mount-root {shlex.quote(mount_root)}",
+        f"--min-free-gb {min_free_gb}",
+        f"--min-free-pct {min_free_pct}",
+        f"--max-cache-gb {max_cache_gb}",
+        f"--connections {connections}",
+        f"--poll-interval {poll_interval}",
+        f"--lookahead {lookahead}",
+    ]
+    if not use_aria2:
+        flags.append("--no-aria2")
+    return (
+        f"nohup nice -n 15 env {env_prefix} clearml-colab-prefetch {' '.join(flags)} "
+        "> /content/clearml_prefetch.log 2>&1 & "
+        'pid=$!; echo "$pid" > /content/clearml_prefetch.pid; '
+        'if ! kill -0 "$pid" 2>/dev/null; then '
+        "echo 'clearml-colab-prefetch failed to start'; "
+        "tail -n 40 /content/clearml_prefetch.log; "
         "fi"
     )
 
@@ -197,6 +282,38 @@ class ColabDriver(CloudDriver):
     keepalive_rotate_seconds = attr.ib(default=90.0)
     keepalive_exec_timeout_seconds = attr.ib(default=140.0)
     keepalive_os_timeout_seconds = attr.ib(default=175.0)
+    enable_data_prefetch = attr.ib(default=False)
+    data_cache_root = attr.ib(default="/content/clearml_data_cache")
+    data_mount_root = attr.ib(default="/data")
+    data_min_free_gb = attr.ib(default=25.0)
+    data_min_free_pct = attr.ib(default=15.0)
+    data_max_cache_gb = attr.ib(default=0.0)
+    data_download_connections = attr.ib(default=16)
+    data_prefetch_poll_interval_seconds = attr.ib(default=15.0)
+    data_prefetch_lookahead = attr.ib(default=3)
+    data_prefetch_package_spec = attr.ib(
+        default="git+https://github.com/rxho/clearml-colab-autoscaler.git"
+    )
+    data_install_aria2 = attr.ib(default=True)
+    data_local_map = attr.ib(factory=dict)
+    data_local_search_dirs = attr.ib(factory=list)
+
+    def _data_env(self) -> dict[str, str]:
+        """Cache settings inherited by tasks calling ``ensure_datasets()``."""
+        env = {
+            "CLEARML_DATA_CACHE_ROOT": str(self.data_cache_root),
+            "CLEARML_DATA_MOUNT_ROOT": str(self.data_mount_root),
+        }
+        if self.data_local_map:
+            env["CLEARML_DATA_LOCAL_MAP"] = json.dumps(
+                {str(key): str(path) for key, path in dict(self.data_local_map).items()},
+                sort_keys=True,
+            )
+        if self.data_local_search_dirs:
+            env["CLEARML_DATA_SEARCH_DIRS"] = os.pathsep.join(
+                str(path) for path in self.data_local_search_dirs
+            )
+        return env
 
     def __attrs_post_init__(self) -> None:
         # Do not call CloudDriver.__attrs_post_init__: that constructs a ClearML
@@ -453,11 +570,33 @@ class ColabDriver(CloudDriver):
         # A non-empty task_id is recorded for single-task AutoScaler compatibility.
         # The daemon watches the priority queues and claims the task; we do not
         # also invoke ``execute``, which could run it twice.
+        data_env = self._data_env()
+        prefetch = None
+        if self.enable_data_prefetch:
+            prefetch = {
+                "package_spec": self.data_prefetch_package_spec,
+                "install_aria2": bool(self.data_install_aria2),
+                "launch": _prefetch_daemon_launch(
+                    queues,
+                    worker_id=worker_id,
+                    cache_root=self.data_cache_root,
+                    mount_root=self.data_mount_root,
+                    min_free_gb=self.data_min_free_gb,
+                    min_free_pct=self.data_min_free_pct,
+                    max_cache_gb=self.data_max_cache_gb,
+                    connections=self.data_download_connections,
+                    poll_interval=self.data_prefetch_poll_interval_seconds,
+                    lookahead=self.data_prefetch_lookahead,
+                    use_aria2=bool(self.data_install_aria2),
+                    data_env=data_env,
+                ),
+            }
         script = render_bootstrap_script(
             conf_text=conf_text,
             extra_bash=self.extra_vm_bash_script or "",
-            launch_bash=_daemon_launch(worker_id, session_name, queues),
+            launch_bash=_daemon_launch(worker_id, session_name, queues, data_env=data_env),
             metadata=metadata,
+            prefetch=prefetch,
         )
         path: str | None = None
         try:
@@ -571,6 +710,27 @@ class ColabDriver(CloudDriver):
             keepalive_rotate_seconds=config.keepalive_rotate_seconds,
             keepalive_exec_timeout_seconds=config.keepalive_exec_timeout_seconds,
             keepalive_os_timeout_seconds=config.keepalive_os_timeout_seconds,
+            enable_data_prefetch=bool(getattr(config, "enable_data_prefetch", False)),
+            data_cache_root=str(getattr(config, "data_cache_root", "/content/clearml_data_cache")),
+            data_mount_root=str(getattr(config, "data_mount_root", "/data")),
+            data_min_free_gb=float(getattr(config, "data_min_free_gb", 25.0)),
+            data_min_free_pct=float(getattr(config, "data_min_free_pct", 15.0)),
+            data_max_cache_gb=float(getattr(config, "data_max_cache_gb", 0.0)),
+            data_download_connections=int(getattr(config, "data_download_connections", 16)),
+            data_prefetch_poll_interval_seconds=float(
+                getattr(config, "data_prefetch_poll_interval_seconds", 15.0)
+            ),
+            data_prefetch_lookahead=int(getattr(config, "data_prefetch_lookahead", 3)),
+            data_prefetch_package_spec=str(
+                getattr(
+                    config,
+                    "data_prefetch_package_spec",
+                    "git+https://github.com/rxho/clearml-colab-autoscaler.git",
+                )
+            ),
+            data_install_aria2=bool(getattr(config, "data_install_aria2", True)),
+            data_local_map=dict(getattr(config, "data_local_map", {}) or {}),
+            data_local_search_dirs=list(getattr(config, "data_local_search_dirs", []) or []),
         )
         values.update(overrides)
         return cls(**values)
