@@ -81,6 +81,13 @@ class CommandResult:
     stderr: str
 
 
+TPU_TIERS: frozenset[str] = frozenset({"V5E1", "V6E1"})
+
+
+def is_tpu_tier(tier: str | None) -> bool:
+    return bool(tier and str(tier).strip().upper() in TPU_TIERS)
+
+
 @dataclass(frozen=True)
 class ColabSession:
     name: str
@@ -88,6 +95,10 @@ class ColabSession:
     hardware: str
     shape: str
     variant: str
+
+    @property
+    def is_tpu(self) -> bool:
+        return self.variant.strip().upper() == "TPU" or is_tpu_tier(self.hardware)
 
 
 @dataclass(frozen=True)
@@ -210,11 +221,15 @@ class ColabCLI:
         """Allocate a runtime. There is intentionally no kill timeout.
 
         ``COLAB_CLI_ASSIGN_RETRIES=0`` makes 503 / TooManyAssignmentsError return
-        immediately instead of retrying inside the CLI.
+        immediately instead of retrying inside the CLI. TPU tiers provision with
+        ``--tpu`` and never take ``--high-mem``.
         """
-        args = ["new", "-s", name, "--gpu", tier]
-        if high_mem:
-            args.append("--high-mem")
+        if is_tpu_tier(tier):
+            args = ["new", "-s", name, "--tpu", tier]
+        else:
+            args = ["new", "-s", name, "--gpu", tier]
+            if high_mem:
+                args.append("--high-mem")
         result = self._run(
             args,
             timeout=None,

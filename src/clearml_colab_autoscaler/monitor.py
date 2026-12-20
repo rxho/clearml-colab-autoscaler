@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .colab_cli import ColabUsage
+from .colab_cli import ColabUsage, is_tpu_tier
 from .config import ScalerConfig
 from .redact import redact
 
@@ -205,7 +205,13 @@ class PoolMonitor:
             if idle_since and self._keep_warm(tier):
                 warm_idle_minutes = max(warm_idle_minutes, (now - float(idle_since)) / 60.0)
 
-        utils = [row["gpu_utilization"] for row in rows if row["gpu_utilization"] is not None]
+        # TPU runtimes carry no NVML; any GPU-shaped metric they publish is not a
+        # real utilization reading and must not distort the GPU pool average.
+        utils = [
+            row["gpu_utilization"]
+            for row in rows
+            if row["gpu_utilization"] is not None and not is_tpu_tier(row["tier"])
+        ]
         tdps = [row["power_tdp_pct"] for row in rows if row["power_tdp_pct"] is not None]
         total_managed = managed_busy + managed_idle
         alerts = self._warm_idle_alerts(managed, queues, hardware, now)
@@ -257,6 +263,8 @@ class PoolMonitor:
         return by_task
 
     def _tdp_for(self, tier: str, name: str) -> float | None:
+        if is_tpu_tier(tier):
+            return None  # TPU runtimes have no NVIDIA NVML TDP reference
         tdp = self.config.tier_tdp_watts.get(tier)
         if tdp:
             return float(tdp)
@@ -343,6 +351,10 @@ class PoolMonitor:
         for row in rows:
             name = row["name"]
             busy_names.add(name)
+            if is_tpu_tier(str(row.get("tier") or "")):
+                # TPU runtimes report no NVML GPU telemetry; never alert on them.
+                self._clear_underutil(name)
+                continue
             util = row["gpu_utilization"]
             tdp_pct = row["power_tdp_pct"]
             low = (

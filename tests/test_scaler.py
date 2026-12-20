@@ -129,15 +129,30 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.queues[0] == "gpu-high-p0"
     assert config.queue_tier_fallback["gpu-low-p0"] == ["T4"]
     assert config.tier_queues["L4"][0] == "gpu-upgrade"
+    assert config.tier_queues["V5E1"] == ["tpu-p0", "tpu-p1"]
     assert config.tier_idle_timeout_minutes == {
         "L4": 0,
         "G4": 20,
         "A100": 15,
         "H100": 10,
         "T4": 15,
+        "V5E1": 5,
+        "V6E1": 5,
     }
-    assert config.high_priority_queues == ["gpu-high-p0", "gpu-mid-p0", "gpu-low-p0"]
+    assert config.high_priority_queues == [
+        "gpu-high-p0",
+        "gpu-mid-p0",
+        "tpu-p0",
+        "gpu-low-p0",
+    ]
     assert config.preemptible_queues == ["gpu-low-p1"]
+    assert config.tpu_resource_name == "tpu"
+    assert config.max_account_tpu == 1
+    assert config.orphan_recovery_mode == "clone_if_progress"
+    assert config.tier_cu_per_hour["V5E1"] == 3.43
+    assert config.tier_cu_per_hour["V6E1"] == 6.0
+    assert "V5E1" not in config.tier_tdp_watts
+    assert config.queue_tier_fallback["tpu-p0"] == ["V5E1"]
     assert config.max_worker_age_hours == 15
     assert config.enable_gpu_upgrade is False
     assert config.secret_key == ""
@@ -364,7 +379,8 @@ def test_preemption_requires_tag_and_preserves_artifacts(tmp_path: Path) -> None
         clock,
         task=NS(id="low-task", name="train"),
         queue=NS(name="colab-p2", id="q2"),
-        queues=[NS(name="colab-p2")],
+        # Managed workers listen to every queue, including the blocked one.
+        queues=[NS(name="colab-p2"), NS(name="colab-p0")],
     )
     queues = [
         _queue("colab-p0", [_entry(clock, "hot-task", 130)], "q0"),
@@ -1629,3 +1645,215 @@ def test_recently_stopped_worker_tracking_expires_after_window(tmp_path: Path) -
     api.tasks.get_all.assert_not_called()
     api.tasks.enqueue.assert_not_called()
     assert worker_id not in scaler.state.recently_stopped_workers
+
+
+def test_gpu_lane_failure_does_not_block_tpu_spin_up(tmp_path: Path) -> None:
+    clock = Clock()
+    api_queues = [
+        _queue("gpu-mid-p1", [_entry(clock, "g-task", 40)]),
+        _queue("tpu-p1", [_entry(clock, "t-task", 40)]),
+    ]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session("cml-colab-l4-g1", "L4")],
+        workers=[],
+        queues=api_queues,
+        max_workers=2,
+        enable_monitor=False,
+    )
+    # Seed an aged record so the listed L4 session is not treated as freshly
+    # booting (which would cover demand on every configured queue for one
+    # boot_grace window). ever_online + offline_since=None keeps orphan
+    # recovery out of this scenario.
+    scaler.state.sessions["cml-colab-l4-g1"] = {
+        "created_at": clock.t - 3600,
+        "first_seen_at": clock.t - 3600,
+        "idle_since": None,
+        "draining": False,
+        "ever_online": True,
+        "offline_since": None,
+        "tier": "L4",
+        "worker_id": "cml-colab:gpu:L4:cml-colab-l4-g1",
+        "queues": ["gpu-mid-p1"],
+    }
+    scaler.config.queues = ["gpu-mid-p1", "tpu-p1"]
+    scaler.config.queue_tier_fallback = {
+        "gpu-mid-p1": ["L4"],
+        "tpu-p1": ["V5E1"],
+    }
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
+        if tier == "L4":
+            raise ColabAllocationError("HTTP 412")
+        return NS(returncode=0)
+
+    cli.create_session.side_effect = create_session
+    scaler.tick()
+    assert "SPIN_UP_FAILED" in _kinds(scaler)
+    assert "SPIN_UP" in _kinds(scaler)  # 1 GPU (existing) + 1 TPU = 2 slots
+    assert any(call.args[1] == "V5E1" for call in cli.create_session.call_args_list)
+    assert scaler.state.lane_backoff["L4"]["consecutive_alloc_failures"] == 1
+    assert scaler.state.lane_backoff["V5E1"]["consecutive_alloc_failures"] == 0
+
+
+def test_preemption_never_crosses_accelerator_family(tmp_path: Path) -> None:
+    clock = Clock()
+    tpu_worker = _worker(
+        clock,
+        worker_id="cml-colab:tpu:V5E1:cml-colab-v5e1-x1",
+        task=NS(id="gpu-task"),
+        queues=[NS(name="gpu-low-p1")],
+    )
+    queues = [
+        _queue("tpu-p0", [_entry(clock, "tpu-hot", 200)]),
+        _queue("gpu-low-p1"),
+    ]
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session("cml-colab-v5e1-x1", "V5E1")],
+        workers=[tpu_worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+        enable_monitor=False,
+        high_priority_queues=["tpu-p0"],
+        preemptible_queues=["gpu-low-p1"],
+    )
+    api.tasks.get_by_id.return_value = NS(id="gpu-task", tags=["preemptible"])
+    scaler.tick()
+    assert "PREEMPT" not in _kinds(scaler)
+    api.tasks.stop.assert_not_called()
+
+    gpu_worker = _worker(
+        clock,
+        worker_id="cml-colab:gpu:T4:cml-colab-t4-x2",
+        task=NS(id="tpu-task"),
+        queues=[NS(name="tpu-p0")],
+    )
+    queues = [
+        _queue("gpu-high-p0", [_entry(clock, "gpu-hot", 200)]),
+        _queue("tpu-p0"),
+    ]
+    scaler2, _cli2, api2 = make_scaler(
+        tmp_path / "reverse",
+        clock,
+        sessions=[_session("cml-colab-t4-x2", "T4")],
+        workers=[gpu_worker],
+        queues=queues,
+        max_workers=1,
+        enable_preemption=True,
+        enable_monitor=False,
+        high_priority_queues=["gpu-high-p0"],
+        preemptible_queues=["tpu-p0"],
+    )
+    api2.tasks.get_by_id.return_value = NS(id="tpu-task", tags=["preemptible"])
+    scaler2.tick()
+    assert "PREEMPT" not in _kinds(scaler2)
+    api2.tasks.stop.assert_not_called()
+
+
+def _seed_lost_worker(scaler: ColabPoolScaler, clock: Clock, session: str, worker_id: str) -> None:
+    scaler.state.sessions[session] = {
+        "created_at": clock.t - 3600,
+        "first_seen_at": clock.t - 3600,
+        "idle_since": None,
+        "draining": False,
+        "ever_online": True,
+        "offline_since": None,
+        "tier": "L4",
+        "worker_id": worker_id,
+        "queues": ["colab-p2"],
+    }
+
+
+def test_session_gone_eviction_clones_task_with_artifacts(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-gone1"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    orphan = NS(
+        id="artifact-task",
+        name="train",
+        status="in_progress",
+        last_worker=worker_id,
+        last_iteration=7,
+        execution=NS(queue="colab-p2", artifacts=[NS(key="ckpt")]),
+        script=NS(requirements=NS(org_pip="torch==2.0\nnumpy", pip="dbus-python\n" * 500)),
+        started=_aware(clock, 30),
+    )
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[_queue("colab-p2")],
+        enable_monitor=False,
+    )
+    _seed_lost_worker(scaler, clock, session, worker_id)
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(tasks=[orphan])
+    api.tasks.clone.return_value = NS(id="clone-1")
+    scaler.tick()
+
+    assert "SESSION_GONE" in _kinds(scaler)
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    api.tasks.stop.assert_called_once_with(
+        task="artifact-task",
+        force=True,
+        status_reason="Recovered from worker loss; cloned to preserve artifacts",
+    )
+    api.tasks.clone.assert_called_once_with(
+        task="artifact-task",
+        new_task_parent="artifact-task",
+    )
+    api.tasks.reset.assert_not_called()  # artifacts must never be wiped
+    api.tasks.set_requirements.assert_called_once_with(
+        task="clone-1",
+        requirements={"pip": "torch==2.0\nnumpy", "org_pip": "torch==2.0\nnumpy"},
+    )
+    api.tasks.enqueue.assert_called_once_with(task="clone-1", queue_name="colab-p2")
+    action = next(a for a in scaler.last_actions if a.kind == "RECOVER_ORPHAN_TASK")
+    assert action.task_id == "clone-1"
+    assert scaler.state.recovered_orphans["artifact-task"]["new_task_id"] == "clone-1"
+
+    # Idempotent: the same orphan is never cloned twice.
+    api.tasks.clone.reset_mock()
+    scaler._recover_stopped_worker_tasks({"colab-p2": _queue("colab-p2")}, clock.t + 5)
+    api.tasks.clone.assert_not_called()
+    # ...and the idempotency marker survives a state reload.
+    from clearml_colab_autoscaler.scaler import ScalerState
+
+    fresh = ScalerState(scaler.state.path)
+    fresh.load()
+    assert fresh.recovered_orphans["artifact-task"]["new_task_id"] == "clone-1"
+
+
+def test_orphan_recovery_always_clone_mode(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-gone2"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    orphan = NS(
+        id="bare-task",
+        name="train",
+        status="in_progress",
+        last_worker=worker_id,
+        last_iteration=0,
+        execution=NS(queue="colab-p2", artifacts=[]),
+        script=NS(requirements={}),
+        started=_aware(clock, 5),
+    )
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[_queue("colab-p2")],
+        enable_monitor=False,
+        orphan_recovery_mode="always_clone",
+    )
+    _seed_lost_worker(scaler, clock, session, worker_id)
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(tasks=[orphan])
+    scaler.tick()
+    api.tasks.clone.assert_called_once_with(task="bare-task", new_task_parent="bare-task")
+    api.tasks.reset.assert_not_called()
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)

@@ -33,6 +33,7 @@ from .colab_cli import (
     ColabCLI,
     ColabSession,
     ColabTransientError,
+    is_tpu_tier,
 )
 from .keepalive import KeepaliveManager
 from .redact import redact, register_secrets
@@ -165,12 +166,17 @@ def _daemon_launch(
     session_name: str,
     queues: list[str],
     data_env: dict[str, str] | None = None,
+    *,
+    cpu_only: bool = False,
+    extra_env: dict[str, str] | None = None,
 ) -> str:
     """Launch the agent. ``--config-file`` is a top-level clearml-agent flag.
 
     Putting it after ``daemon`` makes clearml-agent  exit 2 with
     ``unrecognized arguments: --config-file``. A one-second ``kill -0`` check
     turns an immediate crash into a bootstrap failure so the VM is stopped.
+    TPU runtimes launch ``--cpu-only`` (no CUDA device on the VM) with
+    ``PJRT_DEVICE=TPU`` exported.
     """
     quoted_queues = " ".join(shlex.quote(queue) for queue in queues)
     quoted_worker = shlex.quote(worker_id)
@@ -181,13 +187,17 @@ def _daemon_launch(
     ]
     for key, value in sorted((data_env or {}).items()):
         env_bits.append(f"{key}={shlex.quote(value)}")
+    for key, value in sorted((extra_env or {}).items()):
+        env_bits.append(f"{key}={shlex.quote(value)}")
+    cpu_only_flag = "--cpu-only " if cpu_only else ""
     return (
         "nohup env "
         + " ".join(env_bits)
         + " "
         "clearml-agent --config-file /root/clearml.conf daemon "
         f"--queue {quoted_queues} "
-        "--foreground "
+        + cpu_only_flag
+        + "--foreground "
         "> /content/clearml_agent.log 2>&1 & "
         'pid=$!; echo "$pid" > /content/clearml_agent.pid; '
         "sleep 1; "
@@ -257,6 +267,10 @@ def _count_l4(sessions: list[ColabSession]) -> int:
     return sum(1 for session in sessions if session.hardware.strip().upper() == "L4")
 
 
+def _count_tpu(sessions: list[ColabSession]) -> int:
+    return sum(1 for session in sessions if session.is_tpu)
+
+
 @attr.s
 class ColabDriver(CloudDriver):
     """ClearML cloud driver that allocates Colab GPU sessions."""
@@ -269,10 +283,13 @@ class ColabDriver(CloudDriver):
     session_prefix = attr.ib(default="cml-colab-")
     workers_prefix = attr.ib(default="cml-colab")
     resource_name = attr.ib(default="gpu")
+    tpu_resource_name = attr.ib(default="tpu")
     tier_fallback = attr.ib(factory=lambda: ["L4", "G4", "T4"])
     tier_queues = attr.ib(factory=dict)
     high_mem_tiers = attr.ib(factory=list)
     max_account_l4 = attr.ib(default=2)
+    max_account_tpu = attr.ib(default=1)
+    queue_tier_fallback = attr.ib(factory=dict)
     queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
     cli = attr.ib(default=None)
     keepalive_manager = attr.ib(default=None)
@@ -368,10 +385,12 @@ class ColabDriver(CloudDriver):
             )
             raise
         active_l4 = _count_l4(sessions)
+        active_tpu = _count_tpu(sessions)
         existing = {session.name for session in sessions}
         configured_high_mem = resource.get("high_mem_tiers") or self.high_mem_tiers
         high_mem_tiers = {tier.upper() for tier in configured_high_mem}
         cap = int(resource.get("max_account_l4", self.max_account_l4))
+        tpu_cap = int(resource.get("max_account_tpu", self.max_account_tpu))
 
         for tier in tiers:
             if tier.upper() == "L4" and active_l4 >= cap:
@@ -381,9 +400,17 @@ class ColabDriver(CloudDriver):
                     cap,
                 )
                 continue
+            if is_tpu_tier(tier) and active_tpu >= tpu_cap:
+                self.logger.info(
+                    "skipping %s: active TPU sessions %s >= max_account_tpu %s",
+                    tier,
+                    active_tpu,
+                    tpu_cap,
+                )
+                continue
             session_name = self.make_session_name(tier, existing)
             worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
-            high_mem = tier.upper() in high_mem_tiers
+            high_mem = (not is_tpu_tier(tier)) and (tier.upper() in high_mem_tiers)
             try:
                 self.cli.create_session(session_name, tier, high_mem=high_mem)
             except ColabTransientError:
@@ -434,6 +461,7 @@ class ColabDriver(CloudDriver):
                 "session_name": session_name,
                 "worker_id": worker_id,
                 "tier": tier,
+                "accelerator_type": "tpu" if is_tpu_tier(tier) else "gpu",
                 "created_at_utc": created_at_utc,
                 "queues": list(queues),
                 "task_id": task_id or "",
@@ -445,7 +473,7 @@ class ColabDriver(CloudDriver):
                 worker_id,
             )
             return session_name
-        self.logger.error("all GPU tiers failed allocation: %s", ", ".join(tiers))
+        self.logger.error("all accelerator tiers failed allocation: %s", ", ".join(tiers))
         return None
 
     def spin_down_worker(self, instance_id: str) -> None:
@@ -490,7 +518,31 @@ class ColabDriver(CloudDriver):
         selected = normalized.get(str(tier).upper())
         if selected:
             return selected
-        return self.resolve_queues(resource, queue_name)
+        queues = self.resolve_queues(resource, queue_name)
+        qtf = resource.get("queue_tier_fallback") or self.queue_tier_fallback or {}
+        if not qtf:
+            return queues
+        tpu_tier = is_tpu_tier(tier)
+
+        def same_family(queue: str) -> bool:
+            # Never infer another queue's family from resource["tier_fallback"]:
+            # that list describes the tier currently being provisioned (e.g.
+            # ["V5E1"]), so falling back to it would let a GPU queue pass the
+            # family check on a TPU worker. The global default is the only safe
+            # fallback for queues the user did not declare explicitly.
+            tiers = qtf.get(queue) or self.tier_fallback
+            if not tiers:
+                return True
+            return any(is_tpu_tier(t) for t in tiers) == tpu_tier
+
+        filtered = [queue for queue in queues if same_family(queue)]
+        if queue_name and queue_name not in filtered and same_family(queue_name):
+            filtered.append(queue_name)
+        if not filtered:
+            # Nothing matched the family; keep just the requested queue rather
+            # than leaking the other accelerator's queues onto this worker.
+            return [queue_name] if queue_name else queues
+        return filtered
 
     def resolve_queues(self, resource: dict | None, queue_name: str) -> list[str]:
         resource = resource or {}
@@ -524,12 +576,16 @@ class ColabDriver(CloudDriver):
     ) -> str:
         resource = resource or {}
         resource_name = str(resource.get("resource_name") or self.resource_name)
+        tpu_name = str(resource.get("tpu_resource_name") or self.tpu_resource_name)
         parts = [part for part in (worker_prefix or "").split(":") if part]
         if len(parts) >= 2:
             prefix, name = parts[0], parts[1]
+            if is_tpu_tier(tier) and name == resource_name:
+                # TPU workers must never be labeled with the GPU resource name.
+                name = tpu_name
         else:
             prefix = worker_prefix or self.workers_prefix
-            name = resource_name
+            name = tpu_name if is_tpu_tier(tier) else resource_name
         worker_id = f"{prefix}:{name}:{tier}:{session_name}"
         parsed = WorkerId(worker_id)
         if parsed.cloud_id != session_name:
@@ -549,10 +605,12 @@ class ColabDriver(CloudDriver):
         web_server = self.worker_web_server or self.web_server
         files_server = self.worker_files_server or self.files_server
         created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tpu = is_tpu_tier(tier)
         metadata = {
             "session_name": session_name,
             "worker_id": worker_id,
             "tier": tier,
+            "accelerator_type": "tpu" if tpu else "gpu",
             "created_at_utc": created_at_utc,
             "task_id": task_id,
             "queues": queues,
@@ -594,7 +652,14 @@ class ColabDriver(CloudDriver):
         script = render_bootstrap_script(
             conf_text=conf_text,
             extra_bash=self.extra_vm_bash_script or "",
-            launch_bash=_daemon_launch(worker_id, session_name, queues, data_env=data_env),
+            launch_bash=_daemon_launch(
+                worker_id,
+                session_name,
+                queues,
+                data_env=data_env,
+                cpu_only=tpu,
+                extra_env={"PJRT_DEVICE": "TPU"} if tpu else None,
+            ),
             metadata=metadata,
             prefetch=prefetch,
         )
@@ -710,6 +775,9 @@ class ColabDriver(CloudDriver):
             keepalive_rotate_seconds=config.keepalive_rotate_seconds,
             keepalive_exec_timeout_seconds=config.keepalive_exec_timeout_seconds,
             keepalive_os_timeout_seconds=config.keepalive_os_timeout_seconds,
+            tpu_resource_name=str(getattr(config, "tpu_resource_name", "tpu")),
+            max_account_tpu=int(getattr(config, "max_account_tpu", 1)),
+            queue_tier_fallback=dict(getattr(config, "queue_tier_fallback", {}) or {}),
             enable_data_prefetch=bool(getattr(config, "enable_data_prefetch", False)),
             data_cache_root=str(getattr(config, "data_cache_root", "/content/clearml_data_cache")),
             data_mount_root=str(getattr(config, "data_mount_root", "/data")),
@@ -774,9 +842,12 @@ class ColabDriver(CloudDriver):
             "session_prefix",
             "workers_prefix",
             "resource_name",
+            "tpu_resource_name",
             "tier_fallback",
             "high_mem_tiers",
             "max_account_l4",
+            "max_account_tpu",
+            "queue_tier_fallback",
             "queues",
         ):
             if key in config and config[key] is not None:

@@ -11,6 +11,7 @@ from typing import Any
 
 import yaml
 
+from .colab_cli import is_tpu_tier
 from .keepalive import validate_keepalive_timeouts
 from .redact import register_secrets
 
@@ -83,6 +84,9 @@ _FIELD_NAMES = {
     "underutil_alert_minutes",
     "tier_tdp_watts",
     "tier_cu_per_hour",
+    "tpu_resource_name",
+    "max_account_tpu",
+    "orphan_recovery_mode",
     "enable_data_prefetch",
     "data_cache_root",
     "data_mount_root",
@@ -134,6 +138,8 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "tier_fallback": "tier_fallback",
         "high_mem_tiers": "high_mem_tiers",
         "max_account_l4": "max_account_l4",
+        "tpu_resource_name": "tpu_resource_name",
+        "max_account_tpu": "max_account_tpu",
         "extra_vm_bash_script": "extra_vm_bash_script",
     },
     "scaler": {
@@ -177,6 +183,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "underutil_alert_minutes": "underutil_alert_minutes",
         "tier_tdp_watts": "tier_tdp_watts",
         "tier_cu_per_hour": "tier_cu_per_hour",
+        "orphan_recovery_mode": "orphan_recovery_mode",
         "state_dir": "state_dir",
     },
     "data_cache": {
@@ -247,7 +254,15 @@ def _default_tier_tdp() -> dict[str, float]:
 
 
 def _default_tier_cu() -> dict[str, float]:
-    return {"T4": 1.32, "L4": 2.73, "G4": 12.35, "A100": 12.0, "H100": 18.0}
+    return {
+        "T4": 1.32,
+        "L4": 2.73,
+        "G4": 12.35,
+        "A100": 12.0,
+        "H100": 18.0,
+        "V5E1": 3.43,
+        "V6E1": 6.0,
+    }
 
 
 @dataclass
@@ -275,9 +290,11 @@ class ScalerConfig:
     session_prefix: str = "cml-colab-"
     workers_prefix: str = "cml-colab"
     resource_name: str = "gpu"
+    tpu_resource_name: str = "tpu"
     tier_fallback: list[str] = field(default_factory=_default_tiers)
     high_mem_tiers: list[str] = field(default_factory=list)
     max_account_l4: int = 2
+    max_account_tpu: int = 1
     max_workers: int = 2
 
     queues: list[str] = field(default_factory=_default_queues)
@@ -298,6 +315,7 @@ class ScalerConfig:
     tier_queues: dict[str, list[str]] = field(default_factory=dict)
     tier_idle_timeout_minutes: dict[str, float] = field(default_factory=dict)
     enable_gpu_upgrade: bool = False
+    orphan_recovery_mode: str = "clone_if_progress"
     upgrade_queue: str = "gpu-upgrade"
     upgrade_tag: str = "migratable"
     upgrade_from_tiers: list[str] = field(default_factory=_default_upgrade_from)
@@ -414,6 +432,15 @@ class ScalerConfig:
             raise ConfigError("data_prefetch_poll_interval_seconds must be > 0")
         if self.data_prefetch_lookahead < 1:
             raise ConfigError("data_prefetch_lookahead must be >= 1")
+        _require_name("tpu_resource_name", self.tpu_resource_name)
+        if self.max_account_tpu < 0:
+            raise ConfigError("max_account_tpu must be >= 0")
+        self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
+        if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
+            raise ConfigError(
+                "orphan_recovery_mode must be one of "
+                "clone_if_progress, always_clone, reset"
+            )
         try:
             validate_keepalive_timeouts(
                 os_timeout=self.keepalive_os_timeout_seconds,
@@ -462,6 +489,45 @@ class ScalerConfig:
                 "os_timeout > exec_timeout > 0 "
                 f"({self.bootstrap_os_timeout_seconds} > "
                 f"{self.bootstrap_exec_timeout_seconds})"
+            )
+        # Cross-accelerator isolation is checked last: it must see the fully
+        # normalized mappings, never raw comma-separated strings.
+        self._validate_accelerator_isolation()
+
+    def _validate_accelerator_isolation(self) -> None:
+        """CUDA work must never land on TPUs and TPU work never on GPUs."""
+        for queue_name, tiers in self.queue_tier_fallback.items():
+            has_tpu = any(is_tpu_tier(tier) for tier in tiers)
+            has_gpu = any(not is_tpu_tier(tier) for tier in tiers)
+            if has_tpu and has_gpu:
+                raise ConfigError(
+                    f"queue {queue_name} mixes GPU and TPU tiers {tiers}; "
+                    "each queue must target a single accelerator family"
+                )
+        for tier, watched in self.tier_queues.items():
+            for queue_name in watched:
+                fallback = self.queue_tier_fallback.get(queue_name)
+                if not fallback:
+                    # A queue with no explicit queue_tier_fallback entry belongs
+                    # to the upgrade lane (its target tiers) or to the default
+                    # GPU fallback family — a TPU tier must never watch either.
+                    if queue_name == self.upgrade_queue:
+                        fallback = list(self.upgrade_to_tiers)
+                    else:
+                        fallback = list(self.tier_fallback)
+                queue_is_tpu = any(is_tpu_tier(t) for t in fallback)
+                if is_tpu_tier(tier) != queue_is_tpu:
+                    raise ConfigError(
+                        f"tier {tier} watches queue {queue_name} that belongs to the "
+                        "other accelerator family"
+                    )
+        upgrade_tiers = list(self.upgrade_from_tiers) + list(self.upgrade_to_tiers)
+        if any(is_tpu_tier(tier) for tier in upgrade_tiers) and any(
+            not is_tpu_tier(tier) for tier in upgrade_tiers
+        ):
+            raise ConfigError(
+                "GPU upgrade paths cannot mix TPU and GPU tiers; "
+                "cross-family upgrades are impossible"
             )
 
     @property

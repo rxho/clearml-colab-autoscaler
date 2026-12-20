@@ -18,7 +18,7 @@ from typing import Any
 
 from clearml.automation.auto_scaler import WorkerId
 
-from .colab_cli import ColabSession, ColabTransientError, ColabUsage
+from .colab_cli import ColabSession, ColabTransientError, ColabUsage, is_tpu_tier
 from .config import ScalerConfig
 from .driver import ColabDriver
 from .keepalive import KeepaliveManager
@@ -61,6 +61,7 @@ class ScalerState:
         self.underutil_since: dict[str, float] = {}
         self.telemetry: dict[str, Any] = {}
         self.recently_stopped_workers: dict[str, dict[str, Any]] = {}
+        self.recovered_orphans: dict[str, dict[str, Any]] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -105,6 +106,8 @@ class ScalerState:
         self.recently_stopped_workers = (
             dict(stopped) if isinstance(stopped, dict) else {}
         )
+        recovered = raw.get("recovered_orphans")
+        self.recovered_orphans = dict(recovered) if isinstance(recovered, dict) else {}
 
     def save(self) -> None:
         payload = {
@@ -123,6 +126,7 @@ class ScalerState:
             "underutil_since": self.underutil_since,
             "telemetry": self.telemetry,
             "recently_stopped_workers": self.recently_stopped_workers,
+            "recovered_orphans": self.recovered_orphans,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -206,7 +210,7 @@ class ColabPoolScaler:
 
         actions.extend(self._recover_stopped_worker_tasks(queues, now, sessions))
         actions.extend(self._recover_orphans(sessions, managed, queues, now, planned_down))
-        actions.extend(self._forget_missing(sessions))
+        actions.extend(self._forget_missing(sessions, queues=queues))
         actions.extend(
             self._reconcile_upgrades(sessions, managed, external, queues, now, planned_down)
         )
@@ -344,16 +348,26 @@ class ColabPoolScaler:
             )
         return actions
 
-    def _forget_missing(self, sessions: list[ColabSession]) -> list[ScalerAction]:
+    def _forget_missing(
+        self,
+        sessions: list[ColabSession],
+        queues: dict[str, Any] | None = None,
+    ) -> list[ScalerAction]:
         listed = {session.name for session in sessions}
         actions: list[ScalerAction] = []
+        registered = False
         for name in list(self.state.sessions):
             if name in listed or not name.startswith(self.config.session_prefix):
                 continue
             if not self.dry_run:
                 self.keepalive.stop(name)
-                self.state.sessions.pop(name, None)
+                record = self.state.sessions.pop(name, None) or {}
                 self.state.booting.pop(name, None)
+                # A sudden eviction is a lost worker too: its last dequeued
+                # task needs the same shutdown-race protection.
+                if record.get("ever_online") or record.get("worker_id"):
+                    if self._register_stopped_worker(name, record):
+                        registered = True
             actions.append(
                 ScalerAction(
                     "SESSION_GONE",
@@ -361,6 +375,8 @@ class ColabPoolScaler:
                     detail="removed local state; session is already absent from colab sessions",
                 )
             )
+        if registered and queues is not None:
+            actions.extend(self._recover_stopped_worker_tasks(queues, self._clock(), sessions))
         return actions
 
     def _scale_down(
@@ -586,8 +602,11 @@ class ColabPoolScaler:
             "tier_queues": dict(self.config.tier_queues),
             "queues": list(self.config.queues),
             "resource_name": self.config.resource_name,
+            "tpu_resource_name": self.config.tpu_resource_name,
             "high_mem_tiers": list(self.config.high_mem_tiers),
             "max_account_l4": self.config.max_account_l4,
+            "max_account_tpu": self.config.max_account_tpu,
+            "queue_tier_fallback": dict(self.config.queue_tier_fallback),
         }
         try:
             session_name = self.driver.spin_up_worker(
@@ -649,6 +668,10 @@ class ColabPoolScaler:
         for worker in managed:
             task_id = _task_id(worker)
             if task_id is None:
+                continue
+            # Cross-accelerator isolation: a blocked GPU queue never preempts a
+            # TPU worker, and a blocked TPU queue never preempts a GPU worker.
+            if not self._listens_to(worker, ready_queue):
                 continue
             queue_name = self._running_queue_name(worker, queues)
             if queue_name not in self.config.preemptible_queues:
@@ -774,6 +797,11 @@ class ColabPoolScaler:
             entry = stopped[worker_id]
             if now - float(entry.get("stopped_at") or now) > _STOP_RACE_WINDOW_SECONDS:
                 stopped.pop(worker_id, None)
+        for task_id in list(self.state.recovered_orphans):
+            entry = self.state.recovered_orphans[task_id]
+            recovered_at = float(entry.get("recovered_at") or 0.0)
+            if now - recovered_at > 24 * 3600:
+                self.state.recovered_orphans.pop(task_id, None)
         live_sessions = {session.name for session in (sessions or ())}
         eligible_stopped = {
             worker_id: entry
@@ -790,6 +818,7 @@ class ColabPoolScaler:
                     "name",
                     "status",
                     "last_worker",
+                    "last_iteration",
                     "execution",
                     "script",
                     "started",
@@ -807,20 +836,69 @@ class ColabPoolScaler:
             task_id = str(_get(task, "id") or "")
             last_worker = str(_get(task, "last_worker") or "")
             record = eligible_stopped.get(last_worker)
-            if not task_id or record is None or task_id in migrated:
+            if (
+                not task_id
+                or record is None
+                or task_id in migrated
+                or task_id in self.state.recovered_orphans
+            ):
                 continue
             try:
                 target_queue = self._orphan_target_queue(task, record, queues)
                 org_pip = _org_pip_requirements(task)
-                self.api_client.tasks.stop(
-                    task=task_id,
-                    force=True,
-                    status_reason="Recovered from worker shutdown race",
+                artifact_names = _artifact_keys(_get(_get(task, "execution"), "artifacts"))
+                raw_iter = _get(task, "last_iteration")
+                last_iter = (
+                    int(raw_iter)
+                    if isinstance(raw_iter, (int, float)) and not isinstance(raw_iter, bool)
+                    else 0
                 )
-                self.api_client.tasks.reset(task=task_id, force=True, clear_all=False)
-                if org_pip:
-                    self._restore_org_pip(task_id, task)
-                self.api_client.tasks.enqueue(task=task_id, queue_name=target_queue)
+                mode = self.config.orphan_recovery_mode
+                if mode == "always_clone":
+                    use_clone = True
+                elif mode == "reset":
+                    use_clone = False
+                else:  # clone_if_progress
+                    use_clone = bool(artifact_names) or last_iter > 0
+                if use_clone:
+                    # Mid-run eviction: an in-place reset would wipe the task's
+                    # artifacts and iteration counter. Clone instead; the parent
+                    # task and its Fileserver checkpoints stay untouched.
+                    self.api_client.tasks.stop(
+                        task=task_id,
+                        force=True,
+                        status_reason="Recovered from worker loss; cloned to preserve artifacts",
+                    )
+                    cloned = self.api_client.tasks.clone(task=task_id, new_task_parent=task_id)
+                    new_task_id = _clone_task_id(cloned)
+                    if org_pip:
+                        self._restore_org_pip(new_task_id, task)
+                    self.api_client.tasks.enqueue(task=new_task_id, queue_name=target_queue)
+                    self.state.recovered_orphans[task_id] = {
+                        "new_task_id": new_task_id,
+                        "recovered_at": now,
+                    }
+                    detail = (
+                        f"task {task_id} had {len(artifact_names)} artifact(s) and iteration "
+                        f"{last_iter} on lost worker {last_worker}; stopped parent and "
+                        f"cloned to {new_task_id} in {target_queue}"
+                    )
+                    action_task_id = new_task_id
+                else:
+                    self.api_client.tasks.stop(
+                        task=task_id,
+                        force=True,
+                        status_reason="Recovered from worker shutdown race",
+                    )
+                    self.api_client.tasks.reset(task=task_id, force=True, clear_all=False)
+                    if org_pip:
+                        self._restore_org_pip(task_id, task)
+                    self.api_client.tasks.enqueue(task=task_id, queue_name=target_queue)
+                    detail = (
+                        f"task {task_id} was dequeued by stopped worker {last_worker}; "
+                        f"requeued to {target_queue}"
+                    )
+                    action_task_id = task_id
             except Exception as exc:
                 self.logger.warning(
                     "orphan recovery of %s failed: %s",
@@ -828,16 +906,12 @@ class ColabPoolScaler:
                     redact(str(exc)),
                 )
                 continue
-            detail = (
-                f"task {task_id} was dequeued by stopped worker {last_worker}; "
-                f"requeued to {target_queue}"
-            )
             self.logger.warning("%s", detail)
             actions.append(
                 ScalerAction(
                     "RECOVER_ORPHAN_TASK",
                     session_name=str(record.get("session_name") or ""),
-                    task_id=task_id,
+                    task_id=action_task_id,
                     queue=target_queue,
                     detail=detail,
                 )
@@ -1119,7 +1193,8 @@ class ColabPoolScaler:
         if sessions is None:
             self.logger.info(
                 "tick summary dry_run=%s sessions=unknown managed=unknown active_l4=unknown "
-                "online_managed=%s online_external=%s pending=unknown actions=%s",
+                "active_tpu=unknown online_managed=%s online_external=%s pending=unknown "
+                "actions=%s",
                 self.dry_run,
                 len(managed),
                 len(external),
@@ -1129,13 +1204,15 @@ class ColabPoolScaler:
         prefix = self.config.session_prefix
         managed_sessions = [session for session in sessions if session.name.startswith(prefix)]
         active_l4 = sum(1 for session in sessions if session.hardware.strip().upper() == "L4")
+        active_tpu = sum(1 for session in sessions if session.is_tpu)
         self.logger.info(
-            "tick summary dry_run=%s sessions=%s managed=%s active_l4=%s "
+            "tick summary dry_run=%s sessions=%s managed=%s active_l4=%s active_tpu=%s "
             "online_managed=%s online_external=%s pending=%s actions=%s",
             self.dry_run,
             len(sessions),
             len(managed_sessions),
             active_l4,
+            active_tpu,
             len(managed),
             len(external),
             self._pending_count(queues),
@@ -1225,6 +1302,8 @@ class ColabPoolScaler:
             session_name = self._session_of(worker)
             if not session_name or session_name in self.state.migrations:
                 continue
+            if is_tpu_tier(self._session_tier(session_name)):
+                continue  # GPU upgrade paths never touch TPU sessions
             if self._session_tier(session_name) not in self.config.upgrade_from_tiers:
                 continue
             task_id = _task_id(worker)
@@ -1246,6 +1325,8 @@ class ColabPoolScaler:
             if _task_id(worker) is not None:
                 continue
             session_name = self._session_of(worker)
+            if is_tpu_tier(self._session_tier(session_name)):
+                continue
             if self._session_tier(session_name) in self.config.upgrade_from_tiers:
                 continue
             if (self.state.sessions.get(session_name) or {}).get("draining"):

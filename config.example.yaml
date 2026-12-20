@@ -32,18 +32,23 @@ colab:
   # Sibling sessions such as manual-* are never stopped.
   session_prefix: cml-colab-
   resource_name: gpu
+  # Worker-id resource label for TPU tiers (V5E1/V6E1); they are never ":gpu:".
+  tpu_resource_name: tpu
   tier_fallback:
     - L4
     - G4
     - T4
   # Tiers that should be requested with --high-mem. Empty by default.
+  # GPU-only: TPU tiers never take --high-mem.
   high_mem_tiers: []
   # Counts EVERY active Hardware: L4 session on the account, including unmanaged ones.
   max_account_l4: 2
+  # Account-wide TPU concurrency cap (counts every active TPU session).
+  max_account_tpu: 1
   extra_vm_bash_script: ""
 
 scaler:
-  # Three lanes, each with a high and a normal priority queue.
+  # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.
   queues:
     - gpu-high-p0
     - gpu-high-p1
@@ -51,7 +56,10 @@ scaler:
     - gpu-mid-p1
     - gpu-low-p0
     - gpu-low-p1
-  # Queues omitted here keep using tier_fallback.
+    - tpu-p0
+    - tpu-p1
+  # Queues omitted here keep using tier_fallback. GPU and TPU tiers must never
+  # share a queue.
   queue_tier_fallback:
     gpu-high-p0: [G4, A100, H100]
     gpu-high-p1: [G4, A100, H100]
@@ -59,6 +67,9 @@ scaler:
     gpu-mid-p1: [L4]
     gpu-low-p0: [T4]
     gpu-low-p1: [T4]
+    # V6E1 is also supported: [V6E1].
+    tpu-p0: [V5E1]
+    tpu-p1: [V5E1]
   # Chosen after the assigned tier is known, so a T4 never watches a larger lane.
   tier_queues:
     G4: [gpu-high-p0, gpu-high-p1]
@@ -66,6 +77,8 @@ scaler:
     H100: [gpu-high-p0, gpu-high-p1]
     L4: [gpu-upgrade, gpu-mid-p0, gpu-mid-p1, gpu-low-p0, gpu-low-p1]
     T4: [gpu-low-p0, gpu-low-p1]
+    V5E1: [tpu-p0, tpu-p1]
+    V6E1: [tpu-p0, tpu-p1]
   # 0 means keep the tier warm until the age drain. Other tiers use idle_timeout_minutes.
   tier_idle_timeout_minutes:
     L4: 0
@@ -73,6 +86,9 @@ scaler:
     A100: 15
     H100: 10
     T4: 15
+    # Short idle reclaim for TPUs, not keep-warm.
+    V5E1: 5
+    V6E1: 5
   # Managed Colab sessions plus booting sessions. External free workers do not count.
   max_workers: 2
   # Per-lane cap. A failed G4/A100/H100 attempt must not freeze L4 or T4 for 15 minutes.
@@ -80,6 +96,7 @@ scaler:
   high_priority_queues:
     - gpu-high-p0
     - gpu-mid-p0
+    - tpu-p0
     - gpu-low-p0
   preemptible_queues:
     - gpu-low-p1
@@ -88,6 +105,10 @@ scaler:
   enable_preemption: false
   # Off by default. A tagged running task can move to a larger GPU without reset.
   enable_gpu_upgrade: false
+  # What to do with a task found running on a lost worker:
+  # clone_if_progress (default) clones when it has artifacts or iterations > 0,
+  # always_clone always clones (parent preserved), reset requeues in place.
+  orphan_recovery_mode: clone_if_progress
   upgrade_queue: gpu-upgrade
   upgrade_tag: migratable
   upgrade_from_tiers: [T4]
@@ -123,8 +144,9 @@ scaler:
   underutil_gpu_pct: 40
   underutil_power_pct: 60
   underutil_alert_minutes: 15
+  # TPUs have no NVIDIA NVML TDP, so they only appear in the CU rates.
   tier_tdp_watts: {T4: 70, L4: 72, G4: 300, A100: 400, H100: 700}
-  tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 12.35, A100: 12, H100: 18}
+  tier_cu_per_hour: {T4: 1.32, L4: 2.73, G4: 12.35, A100: 12, H100: 18, V5E1: 3.43, V6E1: 6.0}
   state_dir: /var/lib/clearml-colab-autoscaler
 
 # Declarative dataset hydration: bootstrap installs clearml-colab-prefetch and

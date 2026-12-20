@@ -106,3 +106,95 @@ def test_data_cache_validation_rejects_bad_values(
     bad = ScalerConfig(**values)
     with pytest.raises(ConfigError, match=needle):
         bad.validate()
+
+
+def _make_config(**overrides: object) -> ScalerConfig:
+    config = ScalerConfig()
+    values = {name: getattr(config, name) for name in ScalerConfig.__dataclass_fields__}
+    values.update(overrides)
+    bad = ScalerConfig(**values)  # type: ignore[arg-type]
+    bad.validate()
+    return bad
+
+
+def test_tpu_defaults_are_safe() -> None:
+    config = ScalerConfig()
+    assert config.tpu_resource_name == "tpu"
+    assert config.max_account_tpu == 1
+    assert config.orphan_recovery_mode == "clone_if_progress"
+    assert config.tier_cu_per_hour["V5E1"] == 3.43
+    assert config.tier_cu_per_hour["V6E1"] == 6.0
+    assert "V5E1" not in config.tier_tdp_watts
+
+
+def test_mixed_gpu_tpu_queue_fallback_rejected() -> None:
+    with pytest.raises(ConfigError, match="single accelerator"):
+        _make_config(queue_tier_fallback={"q1": ["L4", "V5E1"]})
+
+
+def test_tier_queue_family_mismatch_rejected() -> None:
+    qtf = {"gpu-q": ["L4"], "tpu-q": ["V5E1"]}
+    with pytest.raises(ConfigError, match="other accelerator"):
+        _make_config(queue_tier_fallback=qtf, tier_queues={"V5E1": ["gpu-q"]})
+    with pytest.raises(ConfigError, match="other accelerator"):
+        _make_config(queue_tier_fallback=qtf, tier_queues={"L4": ["tpu-q"]})
+    ok = _make_config(queue_tier_fallback=qtf, tier_queues={"V5E1": ["tpu-q"]})
+    assert ok.tier_queues == {"V5E1": ["tpu-q"]}
+
+
+def test_upgrade_family_mix_rejected() -> None:
+    with pytest.raises(ConfigError, match="cross-family"):
+        _make_config(upgrade_from_tiers=["T4"], upgrade_to_tiers=["V5E1"])
+    ok = _make_config(upgrade_from_tiers=["V5E1"], upgrade_to_tiers=["V6E1"])
+    assert ok.upgrade_to_tiers == ["V6E1"]
+
+
+def test_tpu_field_validation() -> None:
+    with pytest.raises(ConfigError, match="tpu_resource_name"):
+        _make_config(tpu_resource_name="tpu:bad")
+    with pytest.raises(ConfigError, match="max_account_tpu"):
+        _make_config(max_account_tpu=-1)
+    with pytest.raises(ConfigError, match="orphan_recovery_mode"):
+        _make_config(orphan_recovery_mode="nonsense")
+    normalized = _make_config(orphan_recovery_mode="  ALWAYS_CLONE ")
+    assert normalized.orphan_recovery_mode == "always_clone"
+
+
+def test_isolation_check_runs_after_normalization() -> None:
+    # Regression: the accelerator-isolation check must run at the end of
+    # validate(), after comma-separated string mappings have been normalized
+    # into lists. Checking the raw form would iterate single characters and
+    # silently accept a mixed-family queue.
+    with pytest.raises(ConfigError, match="single accelerator"):
+        _make_config(queue_tier_fallback={"q1": "l4, v5e1"})
+    with pytest.raises(ConfigError, match="other accelerator"):
+        _make_config(
+            queue_tier_fallback={"gpu-q": "L4", "tpu-q": "V5E1"},
+            tier_queues={"v5e1": "gpu-q"},
+        )
+    # Normalization itself still works and the same-family mix passes.
+    ok = _make_config(queue_tier_fallback={"tpu-q": "v5e1"}, tier_queues={"v5e1": "tpu-q"})
+    assert ok.queue_tier_fallback == {"tpu-q": ["V5E1"]}
+    assert ok.tier_queues == {"V5E1": ["tpu-q"]}
+
+
+def test_tpu_tier_cannot_watch_undeclared_gpu_queues() -> None:
+    # Regression: queues with no queue_tier_fallback entry belong to the
+    # default GPU fallback family (or the upgrade lane's target tiers); a TPU
+    # tier must never watch them.
+    with pytest.raises(ConfigError, match="other accelerator"):
+        _make_config(
+            queue_tier_fallback={"tpu-q": ["V5E1"]},
+            tier_queues={"V5E1": ["gpu-mid-p1"]},
+        )
+    with pytest.raises(ConfigError, match="other accelerator"):
+        _make_config(
+            queue_tier_fallback={"tpu-q": ["V5E1"]},
+            tier_queues={"V5E1": ["gpu-upgrade"]},
+        )
+    # ...while GPU tiers keep watching the same undeclared queues legally.
+    ok = _make_config(
+        queue_tier_fallback={"tpu-q": ["V5E1"]},
+        tier_queues={"L4": ["gpu-mid-p1", "gpu-upgrade"]},
+    )
+    assert ok.tier_queues == {"L4": ["gpu-mid-p1", "gpu-upgrade"]}

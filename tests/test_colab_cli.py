@@ -259,3 +259,38 @@ def test_exec_rejects_inverted_timeouts(tmp_path: Path) -> None:
     script.write_text("print('ok')\n", encoding="utf-8")
     with pytest.raises(ValueError, match="os_timeout"):
         ColabCLI().exec_file("sess", str(script), exec_timeout=140, os_timeout=140)
+
+
+def test_tpu_tier_helpers_and_provisioning(monkeypatch: pytest.MonkeyPatch) -> None:
+    from clearml_colab_autoscaler.colab_cli import ColabSession, is_tpu_tier
+
+    assert is_tpu_tier("V5E1")
+    assert is_tpu_tier("v6e1")
+    assert not is_tpu_tier("L4")
+    assert not is_tpu_tier(None)
+
+    seen: dict[str, object] = {}
+
+    def popen(cmd, **kwargs):  # type: ignore[no-untyped-def]
+        seen["cmd"] = cmd
+        return FakeProc(stdout="ready", code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ColabCLI().create_session("cml-colab-v5e1-abc123", "V5E1", high_mem=True)
+    assert seen["cmd"] == [
+        "colab",
+        "--auth=adc",
+        "new",
+        "-s",
+        "cml-colab-v5e1-abc123",
+        "--tpu",
+        "V5E1",
+    ]
+    ColabCLI().create_session("cml-colab-l4-abc123", "L4", high_mem=False)
+    gpu_cmd = seen["cmd"]
+    assert "--gpu" in gpu_cmd and "L4" in gpu_cmd
+    assert "--tpu" not in gpu_cmd and "--high-mem" not in gpu_cmd
+
+    assert ColabSession("s", "ep", "L4", "standard", "TPU").is_tpu
+    assert ColabSession("s", "ep", "V5E1", "standard", "GPU").is_tpu
+    assert not ColabSession("s", "ep", "L4", "standard", "GPU").is_tpu

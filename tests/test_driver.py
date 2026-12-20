@@ -542,3 +542,106 @@ def test_prefetch_daemon_launch_carries_config_file() -> None:
     )
     assert "--config-file /root/clearml.conf" in cmd
     assert "--worker-id cml-colab:gpu:L4:cml-colab-l4-123456" in cmd
+
+
+def test_build_worker_id_tpu_uses_tpu_resource_name() -> None:
+    driver = make_driver()
+    assert (
+        driver.build_worker_id("cml-colab:gpu", "V5E1", "cml-colab-v5e1-abc123")
+        == "cml-colab:tpu:V5E1:cml-colab-v5e1-abc123"
+    )
+    assert (
+        driver.build_worker_id("cml-colab", "V6E1", "cml-colab-v6e1-abc123")
+        == "cml-colab:tpu:V6E1:cml-colab-v6e1-abc123"
+    )
+    assert (
+        driver.build_worker_id("cml-colab:gpu", "L4", "cml-colab-l4-abc123")
+        == "cml-colab:gpu:L4:cml-colab-l4-abc123"
+    )
+    assert driver.build_worker_id(
+        "cml-colab:gpu", "V5E1", "cml-colab-v5e1-abc123", {"tpu_resource_name": "tpu-9"}
+    ).startswith("cml-colab:tpu-9:V5E1:")
+
+
+def test_spin_up_tpu_provisions_with_tpu_and_cpu_only_agent() -> None:
+    driver = make_driver(max_account_tpu=1, tpu_resource_name="tpu")
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    attempted: list[tuple[str, bool]] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append((tier, high_mem))
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    scripts = _capture_exec(cli)
+    session = driver.spin_up_worker(
+        {
+            "tier_fallback": ["V5E1"],
+            "queues": ["tpu-p0"],
+            "tpu_resource_name": "tpu",
+            "max_account_tpu": 1,
+            "high_mem_tiers": ["V5E1"],
+        },
+        "cml-colab:gpu",
+        "tpu-p0",
+        "",
+    )
+    assert attempted == [("V5E1", False)]  # --tpu via tier, never --high-mem
+    assert session is not None and "-v5e1-" in session
+    assert driver.last_metadata["accelerator_type"] == "tpu"
+    assert driver.last_metadata["worker_id"].startswith("cml-colab:tpu:V5E1:")
+    assert scripts and "--cpu-only" in scripts[0]
+    assert "PJRT_DEVICE=TPU" in scripts[0]
+
+
+def test_spin_up_tpu_respects_account_wide_cap() -> None:
+    driver = make_driver(max_account_tpu=1)
+    cli = driver.cli
+    # Unmanaged sibling TPU sessions count toward the cap.
+    cli.list_sessions.return_value = [
+        ColabSession("manual-v5e1", "ep-9", "V5E1", "standard", "TPU"),
+    ]
+    cli.create_session.side_effect = (
+        lambda name, tier, high_mem=False: CommandResult(0, "ready", "")
+    )
+    _capture_exec(cli)
+    assert (
+        driver.spin_up_worker(
+            {"tier_fallback": ["V5E1"], "queues": ["tpu-p0"]},
+            "cml-colab",
+            "tpu-p0",
+            "",
+        )
+        is None
+    )
+    cli.create_session.assert_not_called()
+
+
+def test_resolve_queues_for_tier_never_leaks_cross_family_queues() -> None:
+    driver = make_driver(queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]})
+    resource = {"queues": ["gpu-q", "tpu-q"]}
+    assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-q") == ["tpu-q"]
+    assert driver.resolve_queues_for_tier(resource, "L4", "gpu-q") == ["gpu-q"]
+    # A same-family queue wins; the unknown-family request is not appended.
+    assert driver.resolve_queues_for_tier(resource, "V5E1", "other-q") == ["tpu-q"]
+    # When nothing matches the family, keep only the requested queue.
+    assert driver.resolve_queues_for_tier({"queues": ["gpu-q"]}, "V5E1", "other-q") == [
+        "other-q"
+    ]
+
+
+def test_resolve_queues_for_tier_never_infers_family_from_current_request() -> None:
+    # Regression: with only the TPU queues declared in queue_tier_fallback,
+    # gpu-mid-p1 inherits the global GPU default. resource["tier_fallback"]
+    # describes the tier being provisioned right now (["V5E1"]) and must never
+    # be used to guess another queue's family.
+    driver = make_driver(
+        queues=["gpu-mid-p1", "tpu-p1"],
+        tier_fallback=["L4"],
+        tier_queues={},
+        queue_tier_fallback={"tpu-p1": ["V5E1"]},
+    )
+    resource = {"tier_fallback": ["V5E1"], "queue_tier_fallback": {"tpu-p1": ["V5E1"]}}
+    assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1") == ["tpu-p1"]
+    assert "gpu-mid-p1" not in driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1")

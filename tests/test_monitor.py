@@ -291,3 +291,40 @@ def test_monitor_accepts_list_responses_from_real_clearml_apiclient(tmp_path: Pa
     assert row["power_draw"] == 64.8
     assert row["power_tdp_pct"] == 90.0
     assert api.events.add_batch.called
+
+
+def test_tpu_workers_skip_gpu_underutil_and_tdp(tmp_path: Path) -> None:
+    monitor, api, state, clock = make_monitor(tmp_path)
+    gpu = worker("cml-colab:gpu:L4:cml-colab-l4-a1", task=NS(id="task-1"), queues=("q0",))
+    tpu = worker("cml-colab:tpu:V5E1:cml-colab-v5e1-b2", task=NS(id="task-2"), queues=("tpu-p0",))
+    idle_tpu = worker("cml-colab:tpu:V5E1:cml-colab-v5e1-idle", queues=("tpu-p0",))
+    state.monitor_task_id = "mon-1"
+    gpu_bucket = {
+        "v1": {"variant": "gpu_0_utilization", "value": 95},
+        "v2": {"variant": "gpu_0_power_draw", "value": 60},
+    }
+    tpu_bucket = {"v1": {"variant": "gpu_0_utilization", "value": 3}}
+
+    def tasks_get_all(**kwargs: object) -> NS:
+        return NS(
+            tasks=[
+                NS(id="task-1", name="g", last_metrics={GPU_METRIC_HASH: gpu_bucket}),
+                NS(id="task-2", name="t", last_metrics={GPU_METRIC_HASH: tpu_bucket}),
+            ]
+        )
+
+    api.tasks.get_all.side_effect = tasks_get_all
+    telemetry = monitor.report(
+        sessions=[],
+        managed=[gpu, tpu, idle_tpu],
+        external=[],
+        queues={},
+        now=clock["now"],
+        usage=None,
+    )
+    tpu_row = telemetry["workers"]["cml-colab-v5e1-b2"]
+    assert tpu_row["tier"] == "V5E1"
+    assert tpu_row["power_tdp_pct"] is None
+    assert telemetry["pool"]["avg_gpu_util_pct"] == 95.0  # TPU row does not distort
+    assert telemetry["idle_burn_cu_hr"] == 3.43  # tier_cu_per_hour["V5E1"]
+    assert telemetry["alerts"] == []  # 3% util on a TPU must never alert
