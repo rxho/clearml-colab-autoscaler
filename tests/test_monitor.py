@@ -10,7 +10,11 @@ import pytest
 
 from clearml_colab_autoscaler.colab_cli import ColabUsage
 from clearml_colab_autoscaler.config import ScalerConfig
-from clearml_colab_autoscaler.monitor import GPU_METRIC_HASH, PoolMonitor
+from clearml_colab_autoscaler.monitor import (
+    GPU_METRIC_HASH,
+    ClearMLTaskLogHandler,
+    PoolMonitor,
+)
 from clearml_colab_autoscaler.scaler import ScalerState
 
 NOW = 1_700_000_000.0
@@ -328,3 +332,54 @@ def test_tpu_workers_skip_gpu_underutil_and_tdp(tmp_path: Path) -> None:
     assert telemetry["pool"]["avg_gpu_util_pct"] == 95.0  # TPU row does not distort
     assert telemetry["idle_burn_cu_hr"] == 3.43  # tier_cu_per_hour["V5E1"]
     assert telemetry["alerts"] == []  # 3% util on a TPU must never alert
+
+
+def test_log_handler_forwards_redacted_lifecycle_and_bounds_buffer(tmp_path: Path) -> None:
+    monitor, api, state, _clock = make_monitor(tmp_path)
+    state.monitor_task_id = "mon-1"
+    monitor.attach_log_handler()
+    package_logger = logging.getLogger("clearml_colab_autoscaler.tests")
+    try:
+        package_logger.info("SPIN_UP created session")
+        package_logger.info("ordinary debug-like information")
+        package_logger.warning("tick summary should be dropped")
+        package_logger.warning("SKIP_COOLDOWN should be dropped")
+        package_logger.warning("secret_key=forwarded-secret-value")
+        package_logger.error("worker failed")
+        logging.getLogger("clearml_colab_autoscaler.monitor").warning("self log")
+        assert monitor.flush_logs() == 3
+        requests = api.events.add_batch.call_args.kwargs["requests"]
+        assert [entry["level"] for entry in requests] == ["info", "warning", "error"]
+        assert all(entry["task"] == "mon-1" and entry["type"] == "log" for entry in requests)
+        assert "forwarded-secret-value" not in str(requests)
+        assert "REDACTED" in requests[1]["msg"]
+        assert monitor.flush_logs() == 0
+        assert api.events.add_batch.call_count == 1
+    finally:
+        monitor.detach_log_handler()
+    assert monitor._log_handler is None
+
+    handler = ClearMLTaskLogHandler()
+    for index in range(205):
+        record = logging.LogRecord(
+            "clearml_colab_autoscaler.tests", logging.ERROR, __file__, 1, f"e{index}", (), None
+        )
+        handler.emit(record)
+    drained = handler.drain()
+    assert len(drained) == 200
+    assert drained[0][2].endswith("e5")
+    assert handler.drain() == []
+
+
+def test_attach_log_handler_preserves_debug_level(tmp_path: Path) -> None:
+    package_logger = logging.getLogger("clearml_colab_autoscaler")
+    prev = package_logger.level
+    package_logger.setLevel(logging.DEBUG)
+    try:
+        monitor, _api, _state, _clock = make_monitor(tmp_path, monitor_forward_logs=True)
+        monitor.attach_log_handler()
+        assert package_logger.level == logging.DEBUG
+        monitor.detach_log_handler()
+        assert package_logger.level == logging.DEBUG
+    finally:
+        package_logger.setLevel(prev)

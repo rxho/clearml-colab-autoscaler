@@ -198,3 +198,21 @@ def test_tpu_tier_cannot_watch_undeclared_gpu_queues() -> None:
         tier_queues={"L4": ["gpu-mid-p1", "gpu-upgrade"]},
     )
     assert ok.tier_queues == {"L4": ["gpu-mid-p1", "gpu-upgrade"]}
+
+
+def test_async_spin_up_defaults_and_env_override(tmp_path: Path) -> None:
+    assert ScalerConfig().async_spin_up is True
+    path = write_yaml(tmp_path, "scaler:\n  queues: [q0]\n")
+    config = load_config(
+        path, environ={"COLAB_SCALER_ASYNC_SPIN_UP": "false"}
+    )
+    assert config.async_spin_up is False
+
+
+def test_monitor_forward_logs_default_and_env_override(tmp_path: Path) -> None:
+    assert ScalerConfig().monitor_forward_logs is True
+    path = write_yaml(tmp_path, "scaler:\n  queues: [q0]\n")
+    config = load_config(
+        path, environ={"COLAB_SCALER_MONITOR_FORWARD_LOGS": "false"}
+    )
+    assert config.monitor_forward_logs is False

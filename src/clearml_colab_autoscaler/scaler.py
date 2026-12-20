@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +40,27 @@ class ScalerAction:
     queue: str | None = None
     task_id: str | None = None
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class _InflightSpinUp:
+    lane: str
+    queue_name: str
+    detail: str
+    started_at: float
+    thread: threading.Thread
+
+
+@dataclass(frozen=True)
+class _SpinUpResult:
+    lane: str
+    queue_name: str
+    detail: str
+    session_name: str | None
+    metadata: dict[str, Any]
+    finished_at: float
+    error: str | None = None
+    is_transient: bool = False
 
 
 class ScalerState:
@@ -146,6 +168,7 @@ class ColabPoolScaler:
         *,
         dry_run: bool = False,
         clock: Callable[[], float] | None = None,
+        async_spin_up: bool | None = None,
     ) -> None:
         self.config = config
         self.driver = driver
@@ -153,10 +176,18 @@ class ColabPoolScaler:
         self.keepalive = keepalive or driver.keepalive_manager
         self.dry_run = dry_run
         self._clock = clock or time.time
+        self._async_spin_up = (
+            bool(config.async_spin_up) if async_spin_up is None else async_spin_up
+        )
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, _InflightSpinUp] = {}
+        self._completed_spin_ups: list[_SpinUpResult] = []
         self.logger = logger
         self.state = ScalerState(config.state_path)
         self.state.load()
         self.monitor = PoolMonitor(api_client, config, self.state, clock=self._clock)
+        if self.config.enable_monitor and self.config.monitor_forward_logs and not self.dry_run:
+            self.monitor.attach_log_handler()
         self.last_actions: list[ScalerAction] = []
         self.driver.set_scaler(self)
 
@@ -176,6 +207,106 @@ class ColabPoolScaler:
     def shutdown(self) -> None:
         """Stop keepalive threads. Running Colab sessions are left alone."""
         self.keepalive.stop_all()
+        active = self.inflight_lanes()
+        if active:
+            self.logger.warning(
+                "shutdown with %d in-flight spin-up(s): %s; leaving Colab allocation untouched",
+                len(active),
+                ",".join(sorted(active)),
+            )
+        self.monitor.flush_logs()
+        self.monitor.detach_log_handler()
+
+    def inflight_lanes(self) -> set[str]:
+        with self._inflight_lock:
+            return set(self._inflight)
+
+    def _reap_inflight_spin_ups(self) -> list[ScalerAction]:
+        with self._inflight_lock:
+            completed = list(self._completed_spin_ups)
+            self._completed_spin_ups.clear()
+        actions: list[ScalerAction] = []
+        for res in completed:
+            if res.is_transient:
+                self._mark_lane_transient(res.lane, res.finished_at)
+                self.logger.error(
+                    "spin up aborted by transient colab error: %s", res.error or ""
+                )
+                actions.append(
+                    ScalerAction(
+                        "SPIN_UP_ABORTED", queue=res.queue_name, detail=res.error or ""
+                    )
+                )
+            elif res.error is not None:
+                self._note_lane_failure(res.lane, res.finished_at)
+                self.logger.error("spin up failed: %s", res.error)
+                actions.append(
+                    ScalerAction("SPIN_UP_FAILED", queue=res.queue_name, detail=res.error)
+                )
+            elif not res.session_name:
+                self._note_lane_failure(res.lane, res.finished_at)
+                actions.append(
+                    ScalerAction(
+                        "SPIN_UP_FAILED",
+                        queue=res.queue_name,
+                        detail=f"lane={res.lane} all tiers failed allocation",
+                    )
+                )
+            else:
+                self._note_lane_success(res.lane, res.finished_at)
+                self._note_success(res.finished_at, res.session_name, metadata=res.metadata)
+                actions.append(
+                    ScalerAction(
+                        "SPIN_UP",
+                        session_name=res.session_name,
+                        queue=res.queue_name,
+                        detail=res.detail,
+                    )
+                )
+        return actions
+
+    def _run_async_spin_up(
+        self, lane: str, queue_name: str, resource: dict[str, Any], detail: str
+    ) -> None:
+        session_name = None
+        metadata: dict[str, Any] = {}
+        error = None
+        is_transient = False
+        try:
+            session_name = self.driver.spin_up_worker(
+                resource=resource,
+                worker_prefix=self.config.workers_prefix,
+                queue_name=queue_name,
+                task_id="",
+            )
+            if session_name and hasattr(self.driver, "session_metadata"):
+                metadata = self.driver.session_metadata(session_name)
+        except ColabTransientError as exc:
+            is_transient = True
+            error = redact(str(exc))
+        except Exception as exc:
+            error = redact(str(exc))
+        finally:
+            with self._inflight_lock:
+                self._completed_spin_ups.append(
+                    _SpinUpResult(
+                        lane=lane,
+                        queue_name=queue_name,
+                        detail=detail,
+                        session_name=session_name,
+                        metadata=metadata,
+                        finished_at=self._clock(),
+                        error=error,
+                        is_transient=is_transient,
+                    )
+                )
+                handle = self._inflight.get(lane)
+                if handle is not None and handle.thread is threading.current_thread():
+                    self._inflight.pop(lane, None)
+
+    def _flush_monitor_logs(self) -> None:
+        if self.config.enable_monitor and self.config.monitor_forward_logs and not self.dry_run:
+            self.monitor.flush_logs()
 
     def tick(self) -> list[ScalerAction]:
         now = self._clock()
@@ -195,8 +326,10 @@ class ColabPoolScaler:
                 queues={},
                 actions=actions,
             )
+            self._flush_monitor_logs()
             return actions
 
+        actions.extend(self._reap_inflight_spin_ups())
         self._remember_sessions(sessions, now)
         if not self.dry_run:
             self._attach_keepalive(sessions)
@@ -255,6 +388,7 @@ class ColabPoolScaler:
             queues=queues,
             actions=actions,
         )
+        self._flush_monitor_logs()
         return actions
 
     def _remember_sessions(self, sessions: list[ColabSession], now: float) -> None:
@@ -526,7 +660,8 @@ class ColabPoolScaler:
         booting = self._booting_names(sessions, managed, now, planned_down)
         idle_managed = self._idle_managed(managed, planned_down)
         occupied = self._occupied(sessions, booting, planned_down)
-        slots = self.config.max_workers - len(occupied)
+        active_inflight = self.inflight_lanes()
+        slots = self.config.max_workers - len(occupied) - len(active_inflight)
         by_queue: dict[str, list[tuple[str, str, float]]] = {}
         for item in eligible:
             by_queue.setdefault(item[0], []).append(item)
@@ -540,10 +675,19 @@ class ColabPoolScaler:
             boot_cover = sum(1 for name in booting if self._booting_listens(name, queue_name))
             if len(items) - idle_cover - boot_cover <= 0:
                 continue
+            lane = self._queue_lane(queue_name)
+            if lane in active_inflight:
+                actions.append(
+                    ScalerAction(
+                        "SPIN_UP_IN_FLIGHT",
+                        queue=queue_name,
+                        detail=f"lane={lane} spin-up already in progress",
+                    )
+                )
+                continue
             unmet.append(queue_name)
             if pool_full or spun_up or slots <= 0:
                 continue
-            lane = self._queue_lane(queue_name)
             if lane in handled_lanes:
                 actions.append(
                     ScalerAction(
@@ -557,6 +701,12 @@ class ColabPoolScaler:
             actions.extend(spin_actions)
             handled_lanes.add(lane)
             kinds = {action.kind for action in spin_actions}
+            if "SPIN_UP_STARTED" in kinds:
+                slots -= 1
+                active_inflight.add(lane)
+                if slots <= 0:
+                    break
+                continue
             if "SPIN_UP" in kinds:
                 slots -= 1
                 spun_up = True
@@ -608,6 +758,22 @@ class ColabPoolScaler:
             "max_account_tpu": self.config.max_account_tpu,
             "queue_tier_fallback": dict(self.config.queue_tier_fallback),
         }
+        if self._async_spin_up:
+            thread = threading.Thread(
+                target=self._run_async_spin_up,
+                args=(lane, queue_name, resource, detail),
+                name=f"spin-up-{lane}",
+                daemon=True,
+            )
+            handle = _InflightSpinUp(lane, queue_name, detail, check_at, thread)
+            with self._inflight_lock:
+                self._inflight[lane] = handle
+            thread.start()
+            return [
+                ScalerAction(
+                    "SPIN_UP_STARTED", queue=queue_name, detail=f"lane={lane} {detail}"
+                )
+            ]
         try:
             session_name = self.driver.spin_up_worker(
                 resource=resource,
@@ -944,8 +1110,15 @@ class ColabPoolScaler:
                 return queue_name
         return self.config.queues[0]
 
-    def _note_success(self, now: float, session_name: str) -> None:
-        metadata = self.driver.last_metadata or {}
+    def _note_success(
+        self, now: float, session_name: str, metadata: dict[str, Any] | None = None
+    ) -> None:
+        if not metadata:
+            if hasattr(self.driver, "session_metadata"):
+                metadata = self.driver.session_metadata(session_name)
+            else:
+                metadata = self.driver.last_metadata or {}
+        metadata = metadata or {}
         queues = list(metadata.get("queues") or self.config.queues)
         self.state.booting[session_name] = {
             "started_at": now,
@@ -1193,9 +1366,11 @@ class ColabPoolScaler:
         if sessions is None:
             self.logger.info(
                 "tick summary dry_run=%s sessions=unknown managed=unknown active_l4=unknown "
-                "active_tpu=unknown online_managed=%s online_external=%s pending=unknown "
+                "active_tpu=unknown inflight=%s online_managed=%s online_external=%s "
+                "pending=unknown "
                 "actions=%s",
                 self.dry_run,
+                len(self.inflight_lanes()),
                 len(managed),
                 len(external),
                 len(actions),
@@ -1207,12 +1382,13 @@ class ColabPoolScaler:
         active_tpu = sum(1 for session in sessions if session.is_tpu)
         self.logger.info(
             "tick summary dry_run=%s sessions=%s managed=%s active_l4=%s active_tpu=%s "
-            "online_managed=%s online_external=%s pending=%s actions=%s",
+            "inflight=%s online_managed=%s online_external=%s pending=%s actions=%s",
             self.dry_run,
             len(sessions),
             len(managed_sessions),
             active_l4,
             active_tpu,
+            len(self.inflight_lanes()),
             len(managed),
             len(external),
             self._pending_count(queues),

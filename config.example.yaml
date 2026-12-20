@@ -48,6 +48,10 @@ colab:
   extra_vm_bash_script: ""
 
 scaler:
+  # Allocate independent lanes in background threads; --once stays synchronous.
+  async_spin_up: true
+  # Forward redacted warnings and lifecycle events to the monitor task console.
+  monitor_forward_logs: true
   # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.
   queues:
     - gpu-high-p0

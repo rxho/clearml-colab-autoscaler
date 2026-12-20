@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 
 from .redact import redact
 
 DEFAULT_LIST_TIMEOUT = 30.0
 DEFAULT_STOP_TIMEOUT = 60.0
+_SAFE_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _SESSION_RE_PARTS = (
     r"^\[(?P<name>[^\]]+)\]\s+",
@@ -29,6 +32,27 @@ _SESSION_RE_PARTS = (
     r"(?:\s+\|\s+Status:\s*(?P<status>.*?))?\s*$",
 )
 SESSION_LINE_RE = re.compile("".join(_SESSION_RE_PARTS))
+
+
+def _resolve_colab_python(colab_bin: str) -> str:
+    path = shutil.which(colab_bin)
+    if path is None and Path(colab_bin).exists():
+        path = colab_bin
+    if path is None:
+        raise ColabCommandError(f"cannot resolve colab executable: {colab_bin}")
+    resolved = Path(path).resolve()
+    sibling = resolved.parent / "python"
+    if sibling.is_file():
+        return str(sibling)
+    try:
+        first_line = resolved.read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, IndexError):
+        first_line = ""
+    if first_line.startswith("#!"):
+        interpreter = first_line[2:].strip().split(maxsplit=1)[0]
+        if Path(interpreter).is_file():
+            return interpreter
+    raise ColabCommandError(f"cannot resolve Python interpreter beside {resolved}")
 
 _ALLOCATION_MARKERS = (
     "503",
@@ -243,6 +267,41 @@ class ColabCLI:
             if _is_transient_network(blob):
                 raise ColabTransientError(summary or "colab new failed")
             raise ColabCommandError(summary or "colab new failed")
+        return result
+
+    def unassign_endpoint(
+        self,
+        endpoint_id: str,
+        timeout: float = DEFAULT_STOP_TIMEOUT,
+    ) -> CommandResult:
+        if not _SAFE_ENDPOINT_RE.fullmatch(endpoint_id):
+            raise ValueError("endpoint_id contains unsafe characters")
+        colab_python = _resolve_colab_python(self.colab_bin)
+        command = (
+            "import sys; from colab_cli.common import state; "
+            "state.auth_provider = sys.argv[1]; state.client.unassign(sys.argv[2])"
+        )
+        proc = subprocess.Popen(
+            [colab_python, "-c", command, self.auth_mode, endpoint_id],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            _kill_process_group(proc)
+            stdout, stderr = proc.communicate()
+            raise ColabTimeoutError(
+                f"colab unassign exceeded os timeout {timeout}s: "
+                f"{redact(stderr or stdout or '')}"
+            ) from exc
+        result = CommandResult(proc.returncode or 0, stdout or "", stderr or "")
+        if result.returncode != 0:
+            raise ColabCommandError(_summarize_error(result.stderr or result.stdout))
         return result
 
     def stop_session(self, name: str, timeout: float = DEFAULT_STOP_TIMEOUT) -> CommandResult:

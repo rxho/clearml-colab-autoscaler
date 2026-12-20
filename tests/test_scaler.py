@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -113,6 +114,8 @@ def make_scaler(
         "state_dir": str(tmp_path),
         "queues": ["colab-p0", "colab-p1", "colab-p2"],
     }
+    values.setdefault("async_spin_up", False)
+    values.setdefault("monitor_forward_logs", False)
     values.update(config_overrides)
     config = ScalerConfig(**values)  # type: ignore[arg-type]
     scaler = ColabPoolScaler(config, driver, api, keepalive, clock=clock)
@@ -149,6 +152,8 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.tpu_resource_name == "tpu"
     assert config.max_account_tpu == 1
     assert config.orphan_recovery_mode == "clone_if_progress"
+    assert config.async_spin_up is True
+    assert config.monitor_forward_logs is True
     assert config.tier_cu_per_hour["V5E1"] == 3.43
     assert config.tier_cu_per_hour["V6E1"] == 6.0
     assert "V5E1" not in config.tier_tdp_watts
@@ -1857,3 +1862,235 @@ def test_orphan_recovery_always_clone_mode(tmp_path: Path) -> None:
     api.tasks.clone.assert_called_once_with(task="bare-task", new_task_parent="bare-task")
     api.tasks.reset.assert_not_called()
     assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+
+
+def _async_scaler(
+    tmp_path: Path,
+    clock: Clock,
+    *,
+    queues: list[str],
+    qtf: dict[str, list[str]],
+    max_workers: int = 5,
+) -> tuple[ColabPoolScaler, MagicMock]:
+    entries = [
+        _queue(name, [_entry(clock, f"task-{index}", 40)])
+        for index, name in enumerate(queues)
+    ]
+    scaler, _cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=entries,
+        max_workers=max_workers,
+        enable_monitor=False,
+        async_spin_up=True,
+    )
+    scaler.config.queues = queues
+    scaler.config.queue_tier_fallback = qtf
+    fake = MagicMock()
+    scaler.driver = fake
+    return scaler, fake
+
+
+def _join_inflight(scaler: ColabPoolScaler) -> None:
+    with scaler._inflight_lock:
+        threads = [handle.thread for handle in scaler._inflight.values()]
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+
+def test_async_slow_gpu_does_not_block_tpu_lane(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, driver = _async_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1", "tpu-p1"],
+        qtf={"gpu-mid-p1": ["L4"], "tpu-p1": ["V5E1"]},
+    )
+    gpu_started = threading.Event()
+    release_gpu = threading.Event()
+
+    def spin_up_worker(*, queue_name: str, **kwargs: object) -> str | None:
+        if queue_name == "gpu-mid-p1":
+            gpu_started.set()
+            assert release_gpu.wait(timeout=5)
+            raise ColabAllocationError("HTTP 503")
+        return "tpu-created"
+
+    driver.spin_up_worker.side_effect = spin_up_worker
+    driver.session_metadata.return_value = {
+        "session_name": "tpu-created",
+        "tier": "V5E1",
+        "queues": ["tpu-p1"],
+        "worker_id": "cml-colab:tpu:V5E1:tpu-created",
+    }
+    scaler.tick()
+    assert gpu_started.wait(timeout=5)
+    assert _kinds(scaler).count("SPIN_UP_STARTED") == 2
+    assert scaler.inflight_lanes() == {"L4"}
+    scaler.tick()
+    assert "SPIN_UP" in _kinds(scaler)
+    assert "SPIN_UP_IN_FLIGHT" in _kinds(scaler)
+    assert driver.spin_up_worker.call_count == 2
+    release_gpu.set()
+    _join_inflight(scaler)
+    clock.advance(1)
+    scaler.tick()
+    assert "SPIN_UP_FAILED" in _kinds(scaler)
+    assert scaler.state.lane_backoff["L4"]["consecutive_alloc_failures"] == 1
+    assert scaler.state.lane_backoff["V5E1"]["consecutive_alloc_failures"] == 0
+
+
+def test_async_metadata_isolated_per_session(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, driver = _async_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1", "tpu-p1"],
+        qtf={"gpu-mid-p1": ["L4"], "tpu-p1": ["V5E1"]},
+    )
+    both_started = threading.Barrier(2)
+    metadata = {
+        "gpu-created": {
+            "session_name": "gpu-created",
+            "tier": "L4",
+            "queues": ["gpu-mid-p1"],
+            "worker_id": "cml-colab:gpu:L4:gpu-created",
+        },
+        "tpu-created": {
+            "session_name": "tpu-created",
+            "tier": "V5E1",
+            "queues": ["tpu-p1"],
+            "worker_id": "cml-colab:tpu:V5E1:tpu-created",
+        },
+    }
+
+    def spin_up_worker(*, queue_name: str, **kwargs: object) -> str:
+        both_started.wait(timeout=5)
+        return "gpu-created" if queue_name == "gpu-mid-p1" else "tpu-created"
+
+    driver.spin_up_worker.side_effect = spin_up_worker
+    driver.session_metadata.side_effect = lambda name: dict(metadata[name])
+    scaler.tick()
+    _join_inflight(scaler)
+    clock.advance(1)
+    scaler.tick()
+    assert _kinds(scaler).count("SPIN_UP") == 2
+    for name, expected in metadata.items():
+        assert scaler.state.sessions[name]["tier"] == expected["tier"]
+        assert scaler.state.sessions[name]["queues"] == expected["queues"]
+        assert scaler.state.sessions[name]["worker_id"] == expected["worker_id"]
+        assert scaler.state.booting[name]["tier"] == expected["tier"]
+        assert scaler.state.booting[name]["queues"] == expected["queues"]
+
+
+def test_async_inflight_consumes_worker_slot(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, driver = _async_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1", "tpu-p1"],
+        qtf={"gpu-mid-p1": ["L4"], "tpu-p1": ["V5E1"]},
+        max_workers=1,
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def spin_up_worker(*, queue_name: str, **kwargs: object) -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        return "gpu-created"
+
+    driver.spin_up_worker.side_effect = spin_up_worker
+    driver.session_metadata.return_value = {"session_name": "gpu-created", "tier": "L4"}
+    scaler.tick()
+    assert started.wait(timeout=5)
+    assert driver.spin_up_worker.call_count == 1
+    assert _kinds(scaler).count("SPIN_UP_STARTED") == 1
+    release.set()
+    _join_inflight(scaler)
+
+
+def test_async_transient_and_exception_reaping(tmp_path: Path) -> None:
+    clock = Clock()
+    for exc, kind, transient, failures in (
+        (ColabTransientError("temporary TLS"), "SPIN_UP_ABORTED", True, 0),
+        (RuntimeError("unexpected"), "SPIN_UP_FAILED", False, 1),
+    ):
+        scaler, driver = _async_scaler(
+            tmp_path / kind,
+            clock,
+            queues=["gpu-mid-p1"],
+            qtf={"gpu-mid-p1": ["L4"]},
+        )
+        driver.spin_up_worker.side_effect = exc
+        scaler.tick()
+        _join_inflight(scaler)
+        clock.advance(1)
+        scaler.tick()
+        assert kind in _kinds(scaler)
+        lane = scaler.state.lane_backoff["L4"]
+        assert lane["last_attempt_transient"] is transient
+        assert lane["consecutive_alloc_failures"] == failures
+
+
+def test_shutdown_does_not_wait_for_inflight_spin_up(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, driver = _async_scaler(
+        tmp_path, clock, queues=["gpu-mid-p1"], qtf={"gpu-mid-p1": ["L4"]}
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def spin_up_worker(**kwargs: object) -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        return "gpu-created"
+
+    driver.spin_up_worker.side_effect = spin_up_worker
+    scaler.tick()
+    assert started.wait(timeout=5)
+    scaler.monitor = MagicMock()
+    scaler.shutdown()
+    assert scaler.inflight_lanes() == {"L4"}
+    driver.spin_down_worker.assert_not_called()
+    scaler.keepalive.stop_all.assert_called_once()
+    scaler.monitor.flush_logs.assert_called_once_with()
+    scaler.monitor.detach_log_handler.assert_called_once_with()
+    release.set()
+    _join_inflight(scaler)
+
+
+def test_cli_once_forces_synchronous_spin_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("scaler:\n  queues: [q0]\n", encoding="utf-8")
+    fake = MagicMock()
+    captured: dict[str, object] = {}
+
+    def build_scaler(config: ScalerConfig, **kwargs: object) -> MagicMock:
+        captured.update(kwargs)
+        return fake
+
+    monkeypatch.setattr("clearml_colab_autoscaler.cli.build_scaler", build_scaler)
+    assert main(["--config", str(path), "--once"]) == 0
+    assert captured["async_spin_up"] is False
+    fake.tick.assert_called_once_with()
+
+
+def test_transient_tick_still_flushes_monitor_logs(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        enable_monitor=True,
+        monitor_forward_logs=True,
+    )
+    scaler.monitor.detach_log_handler()
+    scaler.monitor = MagicMock()
+    cli.list_sessions.side_effect = ColabTransientError("temporary TLS")
+    assert scaler.tick() == []
+    scaler.monitor.flush_logs.assert_called_once_with()

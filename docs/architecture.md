@@ -223,3 +223,33 @@ The optional background daemon (`data_cache.enable_prefetch`, default off; CLI `
 TPU tiers (`V5E1`, `V6E1`) are first-class: a queue whose `queue_tier_fallback` names TPU tiers is validated to never mix GPU tiers, `tier_queues` entries are checked against the same family rule, and GPU upgrade paths reject cross-family tiers. `colab new --tpu <tier>` provisions the runtime (`--high-mem` is never sent to TPUs), the worker id uses `tpu_resource_name` (e.g. `cml-colab:tpu:V5E1:cml-colab-v5e1-abc123`), and the agent launches with `--cpu-only` plus `PJRT_DEVICE=TPU` since the VM has no CUDA device. `max_account_tpu` caps account-wide TPU concurrency including unmanaged sibling sessions, TPU lanes back off independently of GPU lanes, preemption never crosses the accelerator family, and the monitor skips NVML-based TDP/underutilization logic for TPUs while still accounting their idle burn via `tier_cu_per_hour`.
 
 Orphan recovery is artifact-preserving. Besides the shutdown race (a stopped worker's just-dequeued task), a sudden Colab eviction now also flows through `SESSION_GONE`: the vanished session's worker id is registered and its `in_progress` task is recovered in the same tick. The recovery mode (`orphan_recovery_mode`) decides between cloning and an in-place reset: `clone_if_progress` (default) stops the parent and clones (`tasks.clone(task=old_id, new_task_parent=old_id)`, `org_pip` restored, clone enqueued on the original queue) whenever the task has uploaded artifacts or `last_iteration > 0`, so Fileserver checkpoints and plots stay attached to the untouched parent; `always_clone` always clones; `reset` keeps the lightweight stop-reset-requeue path. Recovered task ids are remembered in `state.recovered_orphans` for 24 hours, making repeated ticks idempotent across scaler restarts.
+
+## Non-blocking per-lane spin-up (v0.5.1)
+
+`async_spin_up` defaults to `true`. The scaler starts at most one daemon allocation
+thread per lane and reserves a worker slot while it is in flight, so a slow GPU
+allocation does not delay an independent TPU lane, scale-down, orphan recovery,
+or telemetry. Background threads only call `spin_up_worker` and publish immutable
+results; the main reconcile thread applies session metadata, booting records, and
+lane backoff when it reaps those results on a later tick. Driver metadata is kept
+per session under a lock to prevent cross-lane contamination.
+
+`--once` explicitly uses synchronous allocation so a one-shot invocation finishes
+before it exits. Shutdown stops keepalive threads but does not wait for or kill an
+in-flight Colab allocation; the next startup reconciles any resulting session.
+
+## Log forwarding and post-create orphan cleanup (v0.5.1)
+
+With `monitor_forward_logs` enabled (the default), a bounded thread-safe handler
+buffers redacted warnings, errors, and key lifecycle events. Each reconcile tick
+flushes them as ClearML log events to the persistent `DevOps / Colab Pool Monitor`
+task, including ticks aborted by transient session-listing errors. Noisy tick
+messages and monitor self-logs are excluded to prevent feedback loops. Shutdown
+flushes pending records and detaches the handler.
+
+If `colab new` fails after an endpoint was assigned but before the CLI persisted
+its name, the driver compares endpoint IDs from before and after the call. It
+stops only an exact newly named session, or unassigns only a brand-new unnamed
+`[?]` endpoint with the exact requested tier. Pre-existing endpoints, other
+names, and other accelerator tiers are never touched. Cleanup errors are logged
+without masking the original allocation failure.

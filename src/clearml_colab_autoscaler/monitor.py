@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
+from threading import Lock
 from typing import Any
 
 from .colab_cli import ColabUsage, is_tpu_tier
@@ -95,6 +97,65 @@ def _gpu_stats(last_metrics: Any) -> dict[str, float]:
     return stats
 
 
+class ClearMLTaskLogHandler(logging.Handler):
+    """Bounded, redacted log buffer uploaded by the monitor's owning thread."""
+
+    _INFO_MARKERS = (
+        "SPIN_UP",
+        "SPIN_DOWN",
+        "SESSION_GONE",
+        "RECOVER_ORPHAN_TASK",
+        "UPGRADE_",
+        "PREEMPT",
+        "ORPHAN_CLEANUP",
+        "allocated ",
+        "allocation failed",
+        "skipping ",
+    )
+    _NOISY = (
+        "tick summary",
+        "SKIP_COOLDOWN",
+        "WAIT_MIN_QUEUE",
+        "WAIT_FREE_WORKER",
+        "SPIN_UP_IN_FLIGHT",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = Lock()
+        self._records: deque[tuple[int, str, str]] = deque(maxlen=200)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if record.name.startswith("clearml_colab_autoscaler.monitor"):
+                return
+            message = record.getMessage()
+            if any(marker in message for marker in self._NOISY):
+                return
+            if record.levelno < logging.WARNING:
+                if record.levelno != logging.INFO or not any(
+                    marker in message for marker in self._INFO_MARKERS
+                ):
+                    return
+            if record.levelno >= logging.ERROR:
+                level = "error"
+            elif record.levelno >= logging.WARNING:
+                level = "warning"
+            else:
+                level = "info"
+            formatted = f"[{record.name.rsplit('.', 1)[-1]}] {redact(message)}"
+            with self._lock:
+                self._records.append((int(record.created * 1000), level, formatted))
+        except Exception:
+            self.handleError(record)
+
+    def drain(self) -> list[tuple[int, str, str]]:
+        with self._lock:
+            records = list(self._records)
+            self._records.clear()
+            return records
+
+
 class PoolMonitor:
     """Scrape balance, idle burn, and GPU health into one ClearML task."""
 
@@ -110,6 +171,56 @@ class PoolMonitor:
         self.config = config
         self.state = state
         self._clock = clock or time.time
+        self._log_handler: ClearMLTaskLogHandler | None = None
+        self._log_previous_level: int | None = None
+
+    def attach_log_handler(self) -> None:
+        if not (self.config.enable_monitor and self.config.monitor_forward_logs):
+            return
+        if self._log_handler is not None:
+            return
+        self._log_handler = ClearMLTaskLogHandler()
+        package_logger = logging.getLogger("clearml_colab_autoscaler")
+        self._log_previous_level = package_logger.level
+        if package_logger.getEffectiveLevel() > logging.INFO:
+            package_logger.setLevel(logging.INFO)
+        package_logger.addHandler(self._log_handler)
+
+    def detach_log_handler(self) -> None:
+        if self._log_handler is None:
+            return
+        package_logger = logging.getLogger("clearml_colab_autoscaler")
+        package_logger.removeHandler(self._log_handler)
+        if self._log_previous_level is not None:
+            package_logger.setLevel(self._log_previous_level)
+        self._log_previous_level = None
+        self._log_handler.close()
+        self._log_handler = None
+
+    def flush_logs(self) -> int:
+        if self._log_handler is None:
+            return 0
+        records = self._log_handler.drain()
+        if not records:
+            return 0
+        try:
+            task_id = self._ensure_task()
+            if task_id is None:
+                return 0
+            entries = [
+                {
+                    "task": task_id,
+                    "timestamp": timestamp,
+                    "type": "log",
+                    "level": level,
+                    "msg": message,
+                }
+                for timestamp, level, message in records
+            ]
+            return len(entries) if self._send(entries) else 0
+        except Exception as exc:
+            logger.warning("monitor log forwarding failed: %s", redact(str(exc)))
+            return 0
 
     def report(
         self,

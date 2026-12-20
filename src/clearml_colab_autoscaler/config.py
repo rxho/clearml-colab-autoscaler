@@ -87,6 +87,8 @@ _FIELD_NAMES = {
     "tpu_resource_name",
     "max_account_tpu",
     "orphan_recovery_mode",
+    "async_spin_up",
+    "monitor_forward_logs",
     "enable_data_prefetch",
     "data_cache_root",
     "data_mount_root",
@@ -184,6 +186,8 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "tier_tdp_watts": "tier_tdp_watts",
         "tier_cu_per_hour": "tier_cu_per_hour",
         "orphan_recovery_mode": "orphan_recovery_mode",
+        "async_spin_up": "async_spin_up",
+        "monitor_forward_logs": "monitor_forward_logs",
         "state_dir": "state_dir",
     },
     "data_cache": {
@@ -316,6 +320,8 @@ class ScalerConfig:
     tier_idle_timeout_minutes: dict[str, float] = field(default_factory=dict)
     enable_gpu_upgrade: bool = False
     orphan_recovery_mode: str = "clone_if_progress"
+    async_spin_up: bool = True
+    monitor_forward_logs: bool = True
     upgrade_queue: str = "gpu-upgrade"
     upgrade_tag: str = "migratable"
     upgrade_from_tiers: list[str] = field(default_factory=_default_upgrade_from)

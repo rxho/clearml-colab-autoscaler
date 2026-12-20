@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -338,6 +339,8 @@ class ColabDriver(CloudDriver):
         # later helpers. Colab VMs get an explicit worker-facing conf instead.
         self.scaler = None
         self.last_metadata: dict[str, Any] | None = None
+        self._meta_lock = threading.Lock()
+        self._metadata_by_session: dict[str, dict[str, Any]] = {}
         self.last_stop_verified = False
         register_secrets(self.secret_key, self.git_pass, self.auth_token)
         if self.cli is None:
@@ -384,6 +387,7 @@ class ColabDriver(CloudDriver):
                 "refusing to allocate: colab sessions failed, L4 cap is unknown"
             )
             raise
+        before_endpoints = {session.endpoint_id for session in sessions if session.endpoint_id}
         active_l4 = _count_l4(sessions)
         active_tpu = _count_tpu(sessions)
         existing = {session.name for session in sessions}
@@ -414,8 +418,14 @@ class ColabDriver(CloudDriver):
             try:
                 self.cli.create_session(session_name, tier, high_mem=high_mem)
             except ColabTransientError:
+                self._cleanup_post_create_orphan(
+                    session_name=session_name, tier=tier, before_endpoints=before_endpoints
+                )
                 raise
             except Exception as exc:
+                self._cleanup_post_create_orphan(
+                    session_name=session_name, tier=tier, before_endpoints=before_endpoints
+                )
                 if _is_allocation_failure(exc):
                     self.logger.info(
                         "allocation failed for tier %s (%s); trying next tier",
@@ -457,7 +467,7 @@ class ColabDriver(CloudDriver):
                 return None
             self.keepalive_manager.start(session_name)
             created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            self.last_metadata = {
+            meta = {
                 "session_name": session_name,
                 "worker_id": worker_id,
                 "tier": tier,
@@ -466,6 +476,9 @@ class ColabDriver(CloudDriver):
                 "queues": list(queues),
                 "task_id": task_id or "",
             }
+            with self._meta_lock:
+                self.last_metadata = dict(meta)
+                self._metadata_by_session[session_name] = dict(meta)
             self.logger.info(
                 "allocated %s tier %s worker %s",
                 session_name,
@@ -500,6 +513,60 @@ class ColabDriver(CloudDriver):
         if resource.get("gpu_tier"):
             return [str(resource["gpu_tier"])]
         return [str(tier) for tier in self.tier_fallback]
+
+    def _cleanup_post_create_orphan(
+        self, *, session_name: str, tier: str, before_endpoints: set[str]
+    ) -> list[str]:
+        try:
+            after = self.cli.list_sessions()
+        except Exception as exc:
+            self.logger.warning("post-create orphan scan failed: %s", redact(str(exc)))
+            return []
+        want_tier = tier.strip().upper()
+        cleaned: list[str] = []
+        for session in after:
+            endpoint_id = session.endpoint_id
+            if not endpoint_id or endpoint_id in before_endpoints:
+                continue
+            if session.hardware.strip().upper() != want_tier:
+                continue
+            if session.name != session_name and session.name.strip() != "?":
+                continue
+            try:
+                if session.name == session_name:
+                    self.cli.stop_session(session_name)
+                    self.logger.warning(
+                        "ORPHAN_CLEANUP stopped post-create named orphan %s (%s)",
+                        session_name,
+                        endpoint_id,
+                    )
+                else:
+                    self.cli.unassign_endpoint(endpoint_id)
+                    self.logger.warning(
+                        "ORPHAN_CLEANUP unassigned post-create unnamed [?] orphan "
+                        "endpoint %s tier=%s",
+                        endpoint_id,
+                        want_tier,
+                    )
+            except Exception as exc:
+                self.logger.warning(
+                    "ORPHAN_CLEANUP failed for endpoint %s: %s",
+                    endpoint_id,
+                    redact(str(exc)),
+                )
+                continue
+            cleaned.append(endpoint_id)
+        return cleaned
+
+    def session_metadata(self, session_name: str) -> dict[str, Any]:
+        with self._meta_lock:
+            found = self._metadata_by_session.get(session_name)
+            if found is not None:
+                return dict(found)
+            last = self.last_metadata
+            if isinstance(last, dict) and last.get("session_name") == session_name:
+                return dict(last)
+            return dict(last) if isinstance(last, dict) else {}
 
     def resolve_queues_for_tier(
         self,

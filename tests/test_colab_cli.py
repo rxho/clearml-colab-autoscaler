@@ -294,3 +294,40 @@ def test_tpu_tier_helpers_and_provisioning(monkeypatch: pytest.MonkeyPatch) -> N
     assert ColabSession("s", "ep", "L4", "standard", "TPU").is_tpu
     assert ColabSession("s", "ep", "V5E1", "standard", "GPU").is_tpu
     assert not ColabSession("s", "ep", "L4", "standard", "GPU").is_tpu
+
+
+def test_unassign_endpoint_uses_sibling_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / "venv" / "bin"
+    tools.mkdir(parents=True)
+    executable = tools / "colab"
+    executable.write_text("tool", encoding="utf-8")
+    python = tools / "python"
+    python.write_text("python", encoding="utf-8")
+    link = tmp_path / "bin" / "colab"
+    link.parent.mkdir()
+    link.symlink_to(executable)
+    seen: dict[str, object] = {}
+    proc = FakeProc(code=0)
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    result = ColabCLI(colab_bin=str(link)).unassign_endpoint("ep.safe-1")
+    assert result.returncode == 0
+    command = seen["cmd"]
+    assert command[0] == str(python)
+    assert command[1:3] == ["-c", command[2]]
+    assert "state.client.unassign(sys.argv[2])" in command[2]
+    assert command[-2:] == ["adc", "ep.safe-1"]
+    assert seen["kwargs"]["start_new_session"] is True
+    assert proc.communicate_timeouts == [DEFAULT_STOP_TIMEOUT]
+
+
+def test_unassign_endpoint_rejects_unsafe_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unsafe"):
+        ColabCLI(colab_bin=str(tmp_path / "missing")).unassign_endpoint("ep;bad")

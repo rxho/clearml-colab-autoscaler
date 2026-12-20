@@ -67,10 +67,14 @@ def make_api_client(config: ScalerConfig) -> object:
     return APIClient()
 
 
-def build_scaler(config: ScalerConfig, *, dry_run: bool) -> ColabPoolScaler:
+def build_scaler(
+    config: ScalerConfig, *, dry_run: bool, async_spin_up: bool | None = None
+) -> ColabPoolScaler:
     driver = ColabDriver.from_scaler_config(config)
     api_client = make_api_client(config)
-    return ColabPoolScaler(config, driver, api_client, dry_run=dry_run)
+    return ColabPoolScaler(
+        config, driver, api_client, dry_run=dry_run, async_spin_up=async_spin_up
+    )
 
 
 def install_signal_handlers(stop_event: threading.Event) -> dict[int, Any]:
@@ -130,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         config.poll_interval_seconds = args.poll_interval
     try:
-        scaler = build_scaler(config, dry_run=args.dry_run)
+        scaler = build_scaler(
+            config, dry_run=args.dry_run, async_spin_up=False if args.once else None
+        )
     except Exception as exc:
         logger.error("failed to start scaler: %s", redact(str(exc)))
         return 1

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -619,7 +620,10 @@ def test_spin_up_tpu_respects_account_wide_cap() -> None:
 
 
 def test_resolve_queues_for_tier_never_leaks_cross_family_queues() -> None:
-    driver = make_driver(queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]})
+    driver = make_driver(
+        queues=["gpu-q", "tpu-q"],
+        queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]},
+    )
     resource = {"queues": ["gpu-q", "tpu-q"]}
     assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-q") == ["tpu-q"]
     assert driver.resolve_queues_for_tier(resource, "L4", "gpu-q") == ["gpu-q"]
@@ -645,3 +649,101 @@ def test_resolve_queues_for_tier_never_infers_family_from_current_request() -> N
     resource = {"tier_fallback": ["V5E1"], "queue_tier_fallback": {"tpu-p1": ["V5E1"]}}
     assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1") == ["tpu-p1"]
     assert "gpu-mid-p1" not in driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1")
+
+
+def test_concurrent_spin_up_metadata_is_thread_safe() -> None:
+    driver = make_driver(
+        queues=["gpu-q", "tpu-q"],
+        queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]},
+    )
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.return_value = CommandResult(0, "ready", "")
+    barrier = threading.Barrier(2)
+
+    def exec_file(session: str, path: str, **kwargs: object) -> CommandResult:
+        barrier.wait(timeout=5)
+        return CommandResult(0, "ok", "")
+
+    cli.exec_file.side_effect = exec_file
+    sessions: dict[str, str] = {}
+
+    def allocate(queue_name: str, tier: str) -> None:
+        sessions[queue_name] = driver.spin_up_worker(
+            {"tier_fallback": [tier], "queue_tier_fallback": driver.queue_tier_fallback},
+            "cml-colab",
+            queue_name,
+            "",
+        )
+
+    threads = [
+        threading.Thread(target=allocate, args=("gpu-q", "L4")),
+        threading.Thread(target=allocate, args=("tpu-q", "V5E1")),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    gpu_meta = driver.session_metadata(sessions["gpu-q"])
+    tpu_meta = driver.session_metadata(sessions["tpu-q"])
+    assert gpu_meta["session_name"] == sessions["gpu-q"]
+    assert gpu_meta["tier"] == "L4"
+    assert gpu_meta["queues"] == ["gpu-q"]
+    assert tpu_meta["session_name"] == sessions["tpu-q"]
+    assert tpu_meta["tier"] == "V5E1"
+    assert tpu_meta["queues"] == ["tpu-q"]
+    assert gpu_meta["worker_id"] != tpu_meta["worker_id"]
+
+
+def test_post_create_transient_failure_unassigns_new_unnamed_orphan() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.side_effect = [
+        [],
+        [ColabSession("?", "new-ep", "L4", "standard", "GPU")],
+    ]
+    cli.create_session.side_effect = ColabTransientError("SSLEOFError")
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    cli.unassign_endpoint.assert_called_once_with("new-ep")
+    cli.stop_session.assert_not_called()
+
+
+def test_post_create_cleanup_never_touches_unrelated_endpoints() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    before = ColabSession("?", "old-ep", "L4", "standard", "GPU")
+    cli.list_sessions.side_effect = [
+        [before],
+        [
+            before,
+            ColabSession("?", "other-tier", "V5E1", "standard", "TPU"),
+            ColabSession("manual-foo", "other-name", "L4", "standard", "GPU"),
+            ColabSession("?", "new-l4", "L4", "standard", "GPU"),
+        ],
+    ]
+    cli.create_session.side_effect = ColabTransientError("ReadTimeout")
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    cli.unassign_endpoint.assert_called_once_with("new-l4")
+    cli.stop_session.assert_not_called()
+
+
+def test_post_create_failure_stops_new_named_orphan() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    created: list[str] = []
+    after: list[ColabSession] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> None:
+        created.append(name)
+        after.append(ColabSession(name, "new-ep", tier, "standard", "GPU"))
+        raise ColabAllocationError("HTTP 503")
+
+    cli.list_sessions.side_effect = lambda: list(after)
+    cli.create_session.side_effect = create_session
+    result = driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    assert result is None
+    cli.stop_session.assert_called_once_with(created[0])
+    cli.unassign_endpoint.assert_not_called()
