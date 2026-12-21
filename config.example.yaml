@@ -25,6 +25,8 @@ clearml:
   tags: ""
 
 colab:
+  # Cold TPU assignments can exceed the CLI default HTTP timeout.
+  create_request_timeout_seconds: 300
   # Binary invoked as `colab --auth=adc ...`. Never wrap `colab new` in a short timeout.
   bin: colab
   auth_mode: adc
@@ -50,6 +52,8 @@ colab:
 scaler:
   # Allocate independent lanes in background threads; --once stays synchronous.
   async_spin_up: true
+  # Keep watching briefly for endpoints that arrive after a create timeout.
+  orphan_cleanup_delay_seconds: 60
   # Forward redacted warnings and lifecycle events to the monitor task console.
   monitor_forward_logs: true
   # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.

@@ -221,6 +221,14 @@ class ColabPoolScaler:
         with self._inflight_lock:
             return set(self._inflight)
 
+    def _inflight_tiers(self) -> set[str]:
+        return {
+            tier.strip().upper()
+            for lane in self.inflight_lanes()
+            for tier in lane.split(",")
+            if tier.strip()
+        }
+
     def _reap_inflight_spin_ups(self) -> list[ScalerAction]:
         with self._inflight_lock:
             completed = list(self._completed_spin_ups)
@@ -330,6 +338,18 @@ class ColabPoolScaler:
             return actions
 
         actions.extend(self._reap_inflight_spin_ups())
+        if not self.dry_run and hasattr(self.driver, "reap_delayed_orphans"):
+            delayed = self.driver.reap_delayed_orphans(
+                sessions, now, inflight_tiers=self._inflight_tiers()
+            )
+            if delayed:
+                cleaned_set = set(delayed)
+                sessions = [
+                    session for session in sessions if session.endpoint_id not in cleaned_set
+                ]
+                actions.append(
+                    ScalerAction("ORPHAN_CLEANUP", detail=f"delayed cleaned {','.join(delayed)}")
+                )
         self._remember_sessions(sessions, now)
         if not self.dry_run:
             self._attach_keepalive(sessions)

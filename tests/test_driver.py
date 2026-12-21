@@ -747,3 +747,85 @@ def test_post_create_failure_stops_new_named_orphan() -> None:
     assert result is None
     cli.stop_session.assert_called_once_with(created[0])
     cli.unassign_endpoint.assert_not_called()
+
+
+def test_failed_create_registers_watch_and_reaps_late_orphan_safely() -> None:
+    now = [1000.0]
+    driver = make_driver(clock=lambda: now[0])
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.side_effect = ColabAllocationError("timed out")
+    assert driver.spin_up_worker(
+        {"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", ""
+    ) is None
+    assert len(driver._pending_orphan_watches) == 1
+    watch = driver._pending_orphan_watches[0]
+    assert watch.expires_at == 1060.0
+
+    unrelated = [
+        ColabSession("?", "old-ep", "V5E1", "standard", "TPU"),
+        ColabSession("?", "other-tier", "L4", "standard", "GPU"),
+        ColabSession("manual-foo", "other-name", "V5E1", "standard", "TPU"),
+    ]
+    # The pre-existing endpoint must be present in the original snapshot.
+    cli.list_sessions.side_effect = [[unrelated[0]], []]
+    cli.create_session.side_effect = ColabAllocationError("timed out")
+    # Use a fresh driver whose watch contains old-ep as its pre-call snapshot.
+    # Raise the account cap so the pre-existing TPU does not skip create_session.
+    driver2 = make_driver(clock=lambda: now[0], max_account_tpu=2)
+    driver2.cli = cli
+    assert driver2.spin_up_worker(
+        {"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", ""
+    ) is None
+    late = ColabSession("?", "late-ep", "V5E1", "standard", "TPU")
+    sessions = [*unrelated, late]
+    assert driver2.reap_delayed_orphans(
+        sessions, now[0], inflight_tiers={"V5E1"}
+    ) == []
+    cli.unassign_endpoint.assert_not_called()
+    assert driver2.reap_delayed_orphans(sessions, now[0] + 1) == ["late-ep"]
+    cli.unassign_endpoint.assert_called_once_with("late-ep")
+    assert driver2._pending_orphan_watches == []
+
+
+def test_delayed_orphan_retries_then_expires() -> None:
+    now = [1000.0]
+    driver = make_driver(clock=lambda: now[0])
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.side_effect = ColabTransientError("ReadTimeout")
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    orphan = ColabSession("?", "late-ep", "L4", "standard", "GPU")
+    cli.unassign_endpoint.side_effect = RuntimeError("temporary failure")
+    assert driver.reap_delayed_orphans([orphan], 1001.0) == []
+    assert len(driver._pending_orphan_watches) == 1
+    cli.unassign_endpoint.side_effect = None
+    assert driver.reap_delayed_orphans([orphan], 1002.0) == ["late-ep"]
+    assert driver._pending_orphan_watches == []
+
+    cli.list_sessions.return_value = []
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    assert driver.reap_delayed_orphans([], 1060.0) == []
+    assert len(driver._pending_orphan_watches) == 1
+    assert driver.reap_delayed_orphans([orphan], 1060.1) == []
+    assert driver._pending_orphan_watches == []
+
+
+def test_delayed_reap_preserves_concurrently_appended_watch() -> None:
+    now = [1000.0]
+    driver = make_driver(clock=lambda: now[0])
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    cli.create_session.side_effect = ColabAllocationError("timed out")
+    driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "gpu-q", "")
+    orphan = ColabSession("?", "late-ep", "L4", "standard", "GPU")
+
+    def unassign(endpoint: str) -> None:
+        driver._watch_delayed_orphan("new-session", "V5E1", set(), [])
+
+    cli.unassign_endpoint.side_effect = unassign
+    assert driver.reap_delayed_orphans([orphan], 1001.0) == ["late-ep"]
+    assert len(driver._pending_orphan_watches) == 1
+    assert driver._pending_orphan_watches[0].session_name == "new-session"

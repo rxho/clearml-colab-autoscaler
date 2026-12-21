@@ -21,6 +21,8 @@ import secrets
 import shlex
 import tempfile
 import threading
+import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ from clearml.automation.auto_scaler import WorkerId
 from clearml.automation.cloud_driver import CloudDriver
 
 from .colab_cli import (
+    DEFAULT_CREATE_REQUEST_TIMEOUT,
     ColabAllocationError,
     ColabCLI,
     ColabSession,
@@ -272,6 +275,14 @@ def _count_tpu(sessions: list[ColabSession]) -> int:
     return sum(1 for session in sessions if session.is_tpu)
 
 
+@dataclass(frozen=True)
+class _OrphanWatch:
+    session_name: str
+    tier: str
+    before_endpoints: frozenset[str]
+    expires_at: float
+
+
 @attr.s
 class ColabDriver(CloudDriver):
     """ClearML cloud driver that allocates Colab GPU sessions."""
@@ -290,6 +301,9 @@ class ColabDriver(CloudDriver):
     high_mem_tiers = attr.ib(factory=list)
     max_account_l4 = attr.ib(default=2)
     max_account_tpu = attr.ib(default=1)
+    create_request_timeout_seconds = attr.ib(default=DEFAULT_CREATE_REQUEST_TIMEOUT)
+    orphan_cleanup_delay_seconds = attr.ib(default=60.0)
+    clock = attr.ib(default=None)
     queue_tier_fallback = attr.ib(factory=dict)
     queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
     cli = attr.ib(default=None)
@@ -341,10 +355,16 @@ class ColabDriver(CloudDriver):
         self.last_metadata: dict[str, Any] | None = None
         self._meta_lock = threading.Lock()
         self._metadata_by_session: dict[str, dict[str, Any]] = {}
+        self._pending_orphan_watches: list[_OrphanWatch] = []
+        self._clock = self.clock or time.time
         self.last_stop_verified = False
         register_secrets(self.secret_key, self.git_pass, self.auth_token)
         if self.cli is None:
-            self.cli = ColabCLI(colab_bin=self.colab_bin, auth_mode=self.auth_mode)
+            self.cli = ColabCLI(
+                colab_bin=self.colab_bin,
+                auth_mode=self.auth_mode,
+                create_request_timeout=self.create_request_timeout_seconds,
+            )
         if self.keepalive_manager is None:
             self.keepalive_manager = KeepaliveManager(
                 self.cli,
@@ -418,14 +438,16 @@ class ColabDriver(CloudDriver):
             try:
                 self.cli.create_session(session_name, tier, high_mem=high_mem)
             except ColabTransientError:
-                self._cleanup_post_create_orphan(
+                cleaned = self._cleanup_post_create_orphan(
                     session_name=session_name, tier=tier, before_endpoints=before_endpoints
                 )
+                self._watch_delayed_orphan(session_name, tier, before_endpoints, cleaned)
                 raise
             except Exception as exc:
-                self._cleanup_post_create_orphan(
+                cleaned = self._cleanup_post_create_orphan(
                     session_name=session_name, tier=tier, before_endpoints=before_endpoints
                 )
+                self._watch_delayed_orphan(session_name, tier, before_endpoints, cleaned)
                 if _is_allocation_failure(exc):
                     self.logger.info(
                         "allocation failed for tier %s (%s); trying next tier",
@@ -513,6 +535,92 @@ class ColabDriver(CloudDriver):
         if resource.get("gpu_tier"):
             return [str(resource["gpu_tier"])]
         return [str(tier) for tier in self.tier_fallback]
+
+    def _watch_delayed_orphan(
+        self,
+        session_name: str,
+        tier: str,
+        before_endpoints: set[str],
+        cleaned: list[str],
+    ) -> None:
+        if cleaned or self.orphan_cleanup_delay_seconds <= 0:
+            return
+        watch = _OrphanWatch(
+            session_name=session_name,
+            tier=tier.strip().upper(),
+            before_endpoints=frozenset(before_endpoints),
+            expires_at=self._clock() + self.orphan_cleanup_delay_seconds,
+        )
+        with self._meta_lock:
+            self._pending_orphan_watches.append(watch)
+
+    def reap_delayed_orphans(
+        self,
+        sessions: list[ColabSession],
+        now: float,
+        *,
+        inflight_tiers: set[str] | None = None,
+    ) -> list[str]:
+        busy_tiers = {tier.strip().upper() for tier in (inflight_tiers or set()) if tier}
+        with self._meta_lock:
+            watches = [
+                watch for watch in self._pending_orphan_watches if watch.expires_at >= now
+            ]
+            self._pending_orphan_watches = []
+        remaining: list[_OrphanWatch] = []
+        cleaned: list[str] = []
+        cleaned_set: set[str] = set()
+        for watch in watches:
+            if watch.tier in busy_tiers:
+                remaining.append(watch)
+                continue
+            matches = [
+                session
+                for session in sessions
+                if session.endpoint_id
+                and session.endpoint_id not in watch.before_endpoints
+                and session.endpoint_id not in cleaned_set
+                and session.hardware.strip().upper() == watch.tier
+                and (session.name == watch.session_name or session.name.strip() == "?")
+            ]
+            if not matches:
+                remaining.append(watch)
+                continue
+            failed = False
+            watch_cleaned = False
+            for session in matches:
+                try:
+                    if session.name == watch.session_name:
+                        self.cli.stop_session(session.name)
+                        self.logger.warning(
+                            "ORPHAN_CLEANUP delayed stopped late-arriving named orphan %s (%s)",
+                            session.name,
+                            session.endpoint_id,
+                        )
+                    else:
+                        self.cli.unassign_endpoint(session.endpoint_id)
+                        self.logger.warning(
+                            "ORPHAN_CLEANUP delayed unassigned late-arriving [?] orphan "
+                            "endpoint %s tier=%s",
+                            session.endpoint_id,
+                            watch.tier,
+                        )
+                except Exception as exc:
+                    failed = True
+                    self.logger.warning(
+                        "ORPHAN_CLEANUP delayed failed for endpoint %s: %s",
+                        session.endpoint_id,
+                        redact(str(exc)),
+                    )
+                    continue
+                cleaned.append(session.endpoint_id)
+                cleaned_set.add(session.endpoint_id)
+                watch_cleaned = True
+            if failed or not watch_cleaned:
+                remaining.append(watch)
+        with self._meta_lock:
+            self._pending_orphan_watches = remaining + self._pending_orphan_watches
+        return cleaned
 
     def _cleanup_post_create_orphan(
         self, *, session_name: str, tier: str, before_endpoints: set[str]
@@ -844,6 +952,12 @@ class ColabDriver(CloudDriver):
             keepalive_os_timeout_seconds=config.keepalive_os_timeout_seconds,
             tpu_resource_name=str(getattr(config, "tpu_resource_name", "tpu")),
             max_account_tpu=int(getattr(config, "max_account_tpu", 1)),
+            create_request_timeout_seconds=float(
+                getattr(config, "create_request_timeout_seconds", 300.0)
+            ),
+            orphan_cleanup_delay_seconds=float(
+                getattr(config, "orphan_cleanup_delay_seconds", 60.0)
+            ),
             queue_tier_fallback=dict(getattr(config, "queue_tier_fallback", {}) or {}),
             enable_data_prefetch=bool(getattr(config, "enable_data_prefetch", False)),
             data_cache_root=str(getattr(config, "data_cache_root", "/content/clearml_data_cache")),
@@ -914,6 +1028,8 @@ class ColabDriver(CloudDriver):
             "high_mem_tiers",
             "max_account_l4",
             "max_account_tpu",
+            "create_request_timeout_seconds",
+            "orphan_cleanup_delay_seconds",
             "queue_tier_fallback",
             "queues",
         ):

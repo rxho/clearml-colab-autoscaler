@@ -154,6 +154,8 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.orphan_recovery_mode == "clone_if_progress"
     assert config.async_spin_up is True
     assert config.monitor_forward_logs is True
+    assert config.create_request_timeout_seconds == 300
+    assert config.orphan_cleanup_delay_seconds == 60
     assert config.tier_cu_per_hour["V5E1"] == 3.43
     assert config.tier_cu_per_hour["V6E1"] == 6.0
     assert "V5E1" not in config.tier_tdp_watts
@@ -2094,3 +2096,47 @@ def test_transient_tick_still_flushes_monitor_logs(tmp_path: Path) -> None:
     cli.list_sessions.side_effect = ColabTransientError("temporary TLS")
     assert scaler.tick() == []
     scaler.monitor.flush_logs.assert_called_once_with()
+
+
+def test_tick_reaps_late_tpu_orphan_and_releases_account_cap(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[_queue("tpu-p1", [_entry(clock, "tpu-task", 40)])],
+        max_workers=1,
+        enable_monitor=False,
+        max_account_tpu=1,
+        spin_up_cooldown_seconds=30,
+    )
+    scaler.config.queues = ["tpu-p1"]
+    scaler.config.queue_tier_fallback = {"tpu-p1": ["V5E1"]}
+    active: list[ColabSession] = []
+    cli.list_sessions.side_effect = lambda: list(active)
+    cli.create_session.side_effect = ColabAllocationError("timed out")
+    scaler.tick()
+    assert len(scaler.driver._pending_orphan_watches) == 1
+
+    orphan = ColabSession("?", "late-tpu", "V5E1", "standard", "TPU")
+    active.append(orphan)
+
+    def unassign(endpoint: str) -> None:
+        active[:] = [session for session in active if session.endpoint_id != endpoint]
+
+    cli.unassign_endpoint.side_effect = unassign
+    clock.advance(1)
+    scaler.tick()
+    assert "ORPHAN_CLEANUP" in _kinds(scaler)
+    cli.unassign_endpoint.assert_called_once_with("late-tpu")
+    assert active == []
+    assert "late-tpu" not in scaler.state.sessions
+    assert scaler.driver._pending_orphan_watches == []
+
+    cli.create_session.side_effect = None
+    cli.create_session.return_value = NS(returncode=0)
+    clock.advance(31)
+    scaler.tick()
+    assert "SPIN_UP" in _kinds(scaler)
+    assert cli.create_session.call_count == 2

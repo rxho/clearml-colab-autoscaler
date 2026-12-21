@@ -88,6 +88,8 @@ _FIELD_NAMES = {
     "max_account_tpu",
     "orphan_recovery_mode",
     "async_spin_up",
+    "create_request_timeout_seconds",
+    "orphan_cleanup_delay_seconds",
     "monitor_forward_logs",
     "enable_data_prefetch",
     "data_cache_root",
@@ -142,6 +144,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "max_account_l4": "max_account_l4",
         "tpu_resource_name": "tpu_resource_name",
         "max_account_tpu": "max_account_tpu",
+        "create_request_timeout_seconds": "create_request_timeout_seconds",
         "extra_vm_bash_script": "extra_vm_bash_script",
     },
     "scaler": {
@@ -187,6 +190,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "tier_cu_per_hour": "tier_cu_per_hour",
         "orphan_recovery_mode": "orphan_recovery_mode",
         "async_spin_up": "async_spin_up",
+        "orphan_cleanup_delay_seconds": "orphan_cleanup_delay_seconds",
         "monitor_forward_logs": "monitor_forward_logs",
         "state_dir": "state_dir",
     },
@@ -220,6 +224,8 @@ _SECTIONS: dict[str, dict[str, str]] = {
 
 # Standard ClearML variables, plus COLAB_SCALER_<FIELD> for every dataclass field.
 _CLEARML_ENV = {
+    "CLEARML_COLAB_CREATE_REQUEST_TIMEOUT": "create_request_timeout_seconds",
+    "CLEARML_COLAB_ORPHAN_CLEANUP_DELAY_SECONDS": "orphan_cleanup_delay_seconds",
     "CLEARML_API_HOST": "api_server",
     "CLEARML_WEB_HOST": "web_server",
     "CLEARML_FILES_HOST": "files_server",
@@ -299,6 +305,7 @@ class ScalerConfig:
     high_mem_tiers: list[str] = field(default_factory=list)
     max_account_l4: int = 2
     max_account_tpu: int = 1
+    create_request_timeout_seconds: float = 300.0
     max_workers: int = 2
 
     queues: list[str] = field(default_factory=_default_queues)
@@ -321,6 +328,7 @@ class ScalerConfig:
     enable_gpu_upgrade: bool = False
     orphan_recovery_mode: str = "clone_if_progress"
     async_spin_up: bool = True
+    orphan_cleanup_delay_seconds: float = 60.0
     monitor_forward_logs: bool = True
     upgrade_queue: str = "gpu-upgrade"
     upgrade_tag: str = "migratable"
@@ -441,6 +449,10 @@ class ScalerConfig:
         _require_name("tpu_resource_name", self.tpu_resource_name)
         if self.max_account_tpu < 0:
             raise ConfigError("max_account_tpu must be >= 0")
+        if self.create_request_timeout_seconds <= 0:
+            raise ConfigError("create_request_timeout_seconds must be > 0")
+        if self.orphan_cleanup_delay_seconds < 0:
+            raise ConfigError("orphan_cleanup_delay_seconds must be >= 0")
         self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
         if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
             raise ConfigError(

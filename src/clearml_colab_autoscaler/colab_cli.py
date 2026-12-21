@@ -21,6 +21,7 @@ from .redact import redact
 
 DEFAULT_LIST_TIMEOUT = 30.0
 DEFAULT_STOP_TIMEOUT = 60.0
+DEFAULT_CREATE_REQUEST_TIMEOUT = 300.0
 _SAFE_ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _SESSION_RE_PARTS = (
@@ -66,6 +67,7 @@ _ALLOCATION_MARKERS = (
     "DENYLISTED",
     "UNAVAILABLE",
     "ReadTimeout",
+    "timed out",
 )
 _TRANSIENT_MARKERS = (
     "SSLEOFError",
@@ -214,9 +216,15 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
 class ColabCLI:
     """Subprocess facade. Tests inject a fake; production uses ``colab --auth=adc``."""
 
-    def __init__(self, colab_bin: str = "colab", auth_mode: str = "adc") -> None:
+    def __init__(
+        self,
+        colab_bin: str = "colab",
+        auth_mode: str = "adc",
+        create_request_timeout: float = DEFAULT_CREATE_REQUEST_TIMEOUT,
+    ) -> None:
         self.colab_bin = colab_bin
         self.auth_mode = auth_mode
+        self.create_request_timeout = create_request_timeout
         self._active: dict[str, subprocess.Popen[str]] = {}
         self._lock = threading.Lock()
 
@@ -254,10 +262,16 @@ class ColabCLI:
             args = ["new", "-s", name, "--gpu", tier]
             if high_mem:
                 args.append("--high-mem")
+        extra_env = {"COLAB_CLI_ASSIGN_RETRIES": "0"}
+        if not os.environ.get("COLAB_CLI_REQUEST_TIMEOUT") and self.create_request_timeout > 0:
+            value = float(self.create_request_timeout)
+            extra_env["COLAB_CLI_REQUEST_TIMEOUT"] = str(
+                int(value) if value.is_integer() else value
+            )
         result = self._run(
             args,
             timeout=None,
-            extra_env={"COLAB_CLI_ASSIGN_RETRIES": "0"},
+            extra_env=extra_env,
         )
         if result.returncode != 0:
             blob = f"{result.stdout}\n{result.stderr}"

@@ -253,3 +253,15 @@ stops only an exact newly named session, or unassigns only a brand-new unnamed
 `[?]` endpoint with the exact requested tier. Pre-existing endpoints, other
 names, and other accelerator tiers are never touched. Cleanup errors are logged
 without masking the original allocation failure.
+
+## Create timeouts and delayed orphan watches (v0.5.2)
+
+`create_request_timeout_seconds` defaults to 300 seconds and supplies
+`COLAB_CLI_REQUEST_TIMEOUT` when the operator has not explicitly set it. Allocation
+timeout messages use the normal multi-tier fallback path. After a failed create
+with no immediately visible orphan, `orphan_cleanup_delay_seconds` keeps a
+short-lived endpoint watch (60 seconds by default). Each regular reconcile tick
+reuses its session snapshot to clean late-arriving exact-name or unnamed `[?]`
+orphans of the requested tier. A same-tier in-flight allocation pauses the watch;
+failed cleanup is retried until expiry, and concurrent watch registration is
+preserved. No additional session polling, sleeps, or threads are introduced.

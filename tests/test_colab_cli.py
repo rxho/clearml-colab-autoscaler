@@ -331,3 +331,42 @@ def test_unassign_endpoint_uses_sibling_python(
 def test_unassign_endpoint_rejects_unsafe_id(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unsafe"):
         ColabCLI(colab_bin=str(tmp_path / "missing")).unassign_endpoint("ep;bad")
+
+
+def test_create_session_injects_default_request_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COLAB_CLI_REQUEST_TIMEOUT", raising=False)
+    seen: dict[str, object] = {}
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["env"] = kwargs["env"]
+        return FakeProc(stdout="ready", code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ColabCLI(create_request_timeout=300).create_session("cml-colab-v5e1-a1", "V5E1")
+    assert seen["env"]["COLAB_CLI_REQUEST_TIMEOUT"] == "300"
+
+
+def test_create_session_preserves_explicit_request_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COLAB_CLI_REQUEST_TIMEOUT", "777")
+    seen: dict[str, object] = {}
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["env"] = kwargs["env"]
+        return FakeProc(stdout="ready", code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    ColabCLI().create_session("cml-colab-l4-a1", "L4")
+    assert seen["env"]["COLAB_CLI_REQUEST_TIMEOUT"] == "777"
+
+
+def test_create_request_timeout_is_allocation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = FakeProc(stderr="Allocation request for V5E1 timed out", code=1)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabAllocationError, match="timed out"):
+        ColabCLI().create_session("cml-colab-v5e1-a1", "V5E1")

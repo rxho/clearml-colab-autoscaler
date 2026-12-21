@@ -216,3 +216,31 @@ def test_monitor_forward_logs_default_and_env_override(tmp_path: Path) -> None:
         path, environ={"COLAB_SCALER_MONITOR_FORWARD_LOGS": "false"}
     )
     assert config.monitor_forward_logs is False
+
+
+def test_create_timeout_and_orphan_delay_config(tmp_path: Path) -> None:
+    defaults = ScalerConfig()
+    assert defaults.create_request_timeout_seconds == 300.0
+    assert defaults.orphan_cleanup_delay_seconds == 60.0
+    path = write_yaml(
+        tmp_path,
+        "colab:\n  create_request_timeout_seconds: 450\n"
+        "scaler:\n  orphan_cleanup_delay_seconds: 90\n",
+    )
+    config = load_config(path, environ={})
+    assert config.create_request_timeout_seconds == 450.0
+    assert config.orphan_cleanup_delay_seconds == 90.0
+    overridden = load_config(
+        path,
+        environ={
+            "CLEARML_COLAB_CREATE_REQUEST_TIMEOUT": "240.5",
+            "CLEARML_COLAB_ORPHAN_CLEANUP_DELAY_SECONDS": "30",
+        },
+    )
+    assert overridden.create_request_timeout_seconds == 240.5
+    assert overridden.orphan_cleanup_delay_seconds == 30.0
+    for value in (0, -1):
+        with pytest.raises(ConfigError, match="create_request_timeout_seconds"):
+            _make_config(create_request_timeout_seconds=value)
+    with pytest.raises(ConfigError, match="orphan_cleanup_delay_seconds"):
+        _make_config(orphan_cleanup_delay_seconds=-0.1)
