@@ -84,6 +84,7 @@ class ScalerState:
         self.telemetry: dict[str, Any] = {}
         self.recently_stopped_workers: dict[str, dict[str, Any]] = {}
         self.recovered_orphans: dict[str, dict[str, Any]] = {}
+        self.account_usage: dict[str, dict[str, Any]] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -130,6 +131,8 @@ class ScalerState:
         )
         recovered = raw.get("recovered_orphans")
         self.recovered_orphans = dict(recovered) if isinstance(recovered, dict) else {}
+        account_usage = raw.get("account_usage")
+        self.account_usage = dict(account_usage) if isinstance(account_usage, dict) else {}
 
     def save(self) -> None:
         payload = {
@@ -149,6 +152,7 @@ class ScalerState:
             "telemetry": self.telemetry,
             "recently_stopped_workers": self.recently_stopped_workers,
             "recovered_orphans": self.recovered_orphans,
+            "account_usage": self.account_usage,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -185,6 +189,16 @@ class ColabPoolScaler:
         self.logger = logger
         self.state = ScalerState(config.state_path)
         self.state.load()
+        self._last_account_usages: dict[str, ColabUsage] = {}
+        register = getattr(self.driver, "register_session_account", None)
+        if register is not None:
+            # Restore session -> account routing before the first tick so stop,
+            # keepalive, and bootstrap reach the owning Google account.
+            for source in (self.state.sessions, self.state.booting):
+                for name, record in source.items():
+                    account = (record or {}).get("account")
+                    if account:
+                        register(name, str(account))
         self.monitor = PoolMonitor(api_client, config, self.state, clock=self._clock)
         if self.config.enable_monitor and self.config.monitor_forward_logs and not self.dry_run:
             self.monitor.attach_log_handler()
@@ -320,7 +334,11 @@ class ColabPoolScaler:
         now = self._clock()
         actions: list[ScalerAction] = []
         try:
-            sessions = self.driver.cli.list_sessions()
+            sessions = (
+                self.driver.list_all_sessions()
+                if hasattr(self.driver, "list_all_sessions")
+                else self.driver.cli.list_sessions()
+            )
         except ColabTransientError as exc:
             self.logger.error(
                 "transient colab sessions error; skipping tick instead of assuming empty: %s",
@@ -393,6 +411,7 @@ class ColabPoolScaler:
                     queues=queues,
                     now=monitor_now,
                     usage=usage,
+                    account_usages=self._last_account_usages or None,
                 )
             except Exception as exc:
                 self.logger.warning("pool monitor failed: %s", redact(str(exc)))
@@ -437,6 +456,11 @@ class ColabPoolScaler:
                 record.setdefault("offline_since", None)
             if self._age(session.name, now) >= self.config.max_worker_age_hours * 3600:
                 record["draining"] = True
+            account = str(getattr(session, "account", "") or "default")
+            record["account"] = account
+            register = getattr(self.driver, "register_session_account", None)
+            if register is not None:
+                register(session.name, account)
 
     def _attach_keepalive(self, sessions: list[ColabSession]) -> None:
         for session in sessions:
@@ -739,6 +763,55 @@ class ColabPoolScaler:
             actions.extend(self._maybe_preempt(managed, external, queues, now, planned_down))
         return actions
 
+    def _known_account_balances(self) -> dict[str, float]:
+        """Known balances for currently configured accounts (may be partial)."""
+        if not getattr(self.driver, "is_multi_account", False):
+            return {}
+        names = set(getattr(self.driver, "account_names", lambda: [])())
+        if not names:
+            return {}
+        return {
+            name: float(entry["balance"])
+            for name, entry in self.state.account_usage.items()
+            if name in names and isinstance(entry, dict) and "balance" in entry
+        }
+
+    def _account_balances(self) -> dict[str, float]:
+        """Per-account balances, only when every configured account reported."""
+        if not getattr(self.driver, "is_multi_account", False):
+            return {}
+        names = set(getattr(self.driver, "account_names", lambda: [])())
+        known = self._known_account_balances()
+        if not names or not names <= set(known):
+            return {}
+        return known
+
+    def _spin_up_resource(
+        self,
+        tiers: list[str],
+        *,
+        queues: list[str] | None = None,
+        tier_queues: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Allocation hints shared by queue spin-up and the upgrade probe."""
+        return {
+            "tier_fallback": list(tiers),
+            "tier_queues": dict(
+                self.config.tier_queues if tier_queues is None else tier_queues
+            ),
+            "queues": list(self.config.queues if queues is None else queues),
+            "resource_name": self.config.resource_name,
+            "tpu_resource_name": self.config.tpu_resource_name,
+            "high_mem_tiers": list(self.config.high_mem_tiers),
+            "max_account_l4": self.config.max_account_l4,
+            "max_account_tpu": self.config.max_account_tpu,
+            "queue_tier_fallback": dict(self.config.queue_tier_fallback),
+            "account_balances": self._known_account_balances(),
+            "min_cu_balance": float(self.config.min_cu_balance),
+            "high_tier_min_cu_balance": float(self.config.high_tier_min_cu_balance),
+            "account_selection_policy": self.config.account_selection_policy,
+        }
+
     def _maybe_spin_up(
         self,
         eligible: list[tuple[str, str, float]],
@@ -767,17 +840,7 @@ class ColabPoolScaler:
         if guard is not None:
             return [guard]
         self._mark_lane_attempt(lane, check_at)
-        resource = {
-            "tier_fallback": tiers,
-            "tier_queues": dict(self.config.tier_queues),
-            "queues": list(self.config.queues),
-            "resource_name": self.config.resource_name,
-            "tpu_resource_name": self.config.tpu_resource_name,
-            "high_mem_tiers": list(self.config.high_mem_tiers),
-            "max_account_l4": self.config.max_account_l4,
-            "max_account_tpu": self.config.max_account_tpu,
-            "queue_tier_fallback": dict(self.config.queue_tier_fallback),
-        }
+        resource = self._spin_up_resource(tiers)
         if self._async_spin_up:
             thread = threading.Thread(
                 target=self._run_async_spin_up,
@@ -1162,6 +1225,9 @@ class ColabPoolScaler:
         record["queues"] = list(metadata.get("queues") or record.get("queues") or [])
         record["worker_id"] = metadata.get("worker_id", "")
         record["draining"] = False
+        account = str(metadata.get("account") or "default")
+        record["account"] = account
+        self.state.booting[session_name]["account"] = account
 
     def _queue_lane(self, queue_name: str) -> str:
         tiers = self.config.queue_tier_fallback.get(queue_name) or self.config.tier_fallback
@@ -1212,14 +1278,32 @@ class ColabPoolScaler:
             return tiers, None
         balance = float(usage.get("balance") or 0.0)
         floor = float(self.config.min_cu_balance)
-        if floor > 0 and balance < floor:
+        multi = getattr(self.driver, "is_multi_account", False)
+        balances = self._account_balances()
+        known = self._known_account_balances()
+        # With several accounts the pool is only starved once every account has
+        # reported and NO account can pay; partial readings defer to the driver,
+        # while legacy aggregate-only state still uses last_usage.
+        blocked = False
+        if floor > 0:
+            if balances:
+                blocked = not any(value >= floor for value in balances.values())
+            elif not (multi and known):
+                blocked = balance < floor
+        if blocked:
             return [], ScalerAction(
                 "SKIP_LOW_BALANCE",
                 queue=queue_name,
                 detail=f"balance {balance:.2f} CU is below min_cu_balance {floor:.2f}",
             )
         high_floor = float(self.config.high_tier_min_cu_balance)
-        if high_floor > 0 and balance < high_floor:
+        strip_high = False
+        if high_floor > 0:
+            if balances:
+                strip_high = not any(value >= high_floor for value in balances.values())
+            elif not (multi and known):
+                strip_high = balance < high_floor
+        if strip_high:
             kept = [tier for tier in tiers if str(tier).upper() not in _HIGH_COST_TIERS]
             dropped = [tier for tier in tiers if str(tier).upper() in _HIGH_COST_TIERS]
             if not kept:
@@ -1248,11 +1332,34 @@ class ColabPoolScaler:
         return now - float(last) >= self.config.monitor_interval_seconds
 
     def _fetch_usage(self, now: float) -> ColabUsage | None:
-        try:
-            usage = self.driver.cli.get_usage()
-        except Exception as exc:
-            self.logger.warning("colab usage fetch failed: %s", redact(str(exc)))
-            return None
+        self._last_account_usages = {}
+        if getattr(self.driver, "is_multi_account", False) and hasattr(
+            self.driver, "get_all_usage"
+        ):
+            per_account = self.driver.get_all_usage()
+            self._last_account_usages = dict(per_account)
+            for name, entry in per_account.items():
+                self.state.account_usage[name] = {
+                    "balance": float(entry.balance),
+                    "usage_rate": float(entry.usage_rate),
+                    "active_assignments": int(entry.active_assignments),
+                    "fetched_at": now,
+                }
+            if not per_account:
+                return None
+            usage = ColabUsage(
+                balance=sum(float(entry.balance) for entry in per_account.values()),
+                usage_rate=sum(float(entry.usage_rate) for entry in per_account.values()),
+                active_assignments=sum(
+                    int(entry.active_assignments) for entry in per_account.values()
+                ),
+            )
+        else:
+            try:
+                usage = self.driver.cli.get_usage()
+            except Exception as exc:
+                self.logger.warning("colab usage fetch failed: %s", redact(str(exc)))
+                return None
         self.state.last_usage = {
             "balance": float(usage.balance),
             "usage_rate": float(usage.usage_rate),
@@ -1544,14 +1651,11 @@ class ColabPoolScaler:
         return now - float(last) >= self.config.upgrade_probe_interval_seconds
 
     def _probe_upgrade_target(self, now: float) -> str | None:
-        resource = {
-            "tier_fallback": list(self.config.upgrade_to_tiers),
-            "tier_queues": self._upgrade_tier_queues(),
-            "queues": [self.config.upgrade_queue],
-            "resource_name": self.config.resource_name,
-            "high_mem_tiers": list(self.config.high_mem_tiers),
-            "max_account_l4": self.config.max_account_l4,
-        }
+        resource = self._spin_up_resource(
+            self.config.upgrade_to_tiers,
+            queues=[self.config.upgrade_queue],
+            tier_queues=self._upgrade_tier_queues(),
+        )
         try:
             session_name = self.driver.spin_up_worker(
                 resource=resource,

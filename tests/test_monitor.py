@@ -177,9 +177,7 @@ def test_monitor_distinguishes_scheduling_fault_vs_demand_drought(
     assert "WARM_GPU_IDLE_DEMAND_DROUGHT" in caplog.text
     requests = api.events.add_batch.call_args.kwargs["requests"]
     log_events = [entry for entry in requests if entry["type"] == "log"]
-    assert log_events and all(
-        "WARM_GPU_IDLE" in entry["msg"] for entry in log_events
-    )
+    assert log_events and all("WARM_GPU_IDLE" in entry["msg"] for entry in log_events)
     # Diagnostics only alert: the warm sessions and their state are untouched.
     assert state.sessions["cml-colab-t4-a1"]["idle_since"] == now - 16 * 60
     assert state.sessions["cml-colab-l4-b2"]["idle_since"] == now - 16 * 60
@@ -383,3 +381,45 @@ def test_attach_log_handler_preserves_debug_level(tmp_path: Path) -> None:
         assert package_logger.level == logging.DEBUG
     finally:
         package_logger.setLevel(prev)
+
+
+def test_per_account_scalars_only_in_multi_account_mode(tmp_path: Path) -> None:
+    monitor, api, state, clock = make_monitor(tmp_path)
+    state.monitor_task_id = "mon-1"
+    single = {"a": ColabUsage(10.0, 1.0, 1)}
+    both = {
+        "a": ColabUsage(1.0, 2.0, 1),
+        "b": ColabUsage(40.0, 3.0, 2),
+    }
+    busy = worker("cml-colab:gpu:L4:cml-colab-l4-a1", task=NS(id="task-1"), queues=("q0",))
+    for usages, expected in ((single, 0), (both, 6)):
+        api.events.add_batch.reset_mock()
+        telemetry = monitor.report(
+            sessions=[
+                NS(
+                    name="cml-colab-l4-a1",
+                    hardware="L4",
+                    endpoint_id="ep",
+                    shape="standard",
+                    variant="GPU",
+                    account="b",
+                )
+            ],
+            managed=[busy],
+            external=[],
+            queues={},
+            now=clock["now"],
+            usage=ColabUsage(41.0, 5.0, 3),
+            account_usages=usages,
+        )
+        requests = api.events.add_batch.call_args.kwargs["requests"]
+        scalars = scalar_map(requests)
+        assert sum(1 for (_, variant) in scalars if variant.startswith("acct:")) == expected
+        # Aggregate series are unchanged.
+        assert scalars[("Colab / Balance (CU)", "balance")] == 41.0
+        assert scalars[("Colab / Usage Rate (CU/hr)", "total")] == 5.0
+        assert telemetry["workers"]["cml-colab-l4-a1"]["account"] == "b"
+    assert scalars[("Colab / Balance (CU)", "acct:a")] == 1.0
+    assert scalars[("Colab / Balance (CU)", "acct:b")] == 40.0
+    assert scalars[("Colab / Usage Rate (CU/hr)", "acct:b")] == 3.0
+    assert scalars[("Pool / Active Assignments", "acct:a")] == 1

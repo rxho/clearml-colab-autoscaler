@@ -231,10 +231,13 @@ class PoolMonitor:
         queues: dict[str, Any],
         now: float,
         usage: ColabUsage | None,
+        account_usages: dict[str, ColabUsage] | None = None,
     ) -> dict[str, Any]:
         """Snapshot the pool, upload scalars, and store diagnostics. Never raises."""
         try:
-            telemetry = self._collect(sessions, managed, external, queues, now, usage)
+            telemetry = self._collect(
+                sessions, managed, external, queues, now, usage, account_usages
+            )
         except Exception as exc:
             logger.warning("monitor snapshot failed: %s", redact(str(exc)))
             return {}
@@ -259,9 +262,14 @@ class PoolMonitor:
         queues: dict[str, Any],
         now: float,
         usage: ColabUsage | None,
+        account_usages: dict[str, ColabUsage] | None = None,
     ) -> dict[str, Any]:
         hardware = {
             str(_get(session, "name")): str(_get(session, "hardware") or "").upper()
+            for session in sessions
+        }
+        hardware_accounts = {
+            str(_get(session, "name")): str(_get(session, "account") or "")
             for session in sessions
         }
         managed_busy = managed_idle = external_busy = external_idle = 0
@@ -301,6 +309,11 @@ class PoolMonitor:
                     "power_tdp_pct": tdp_pct,
                     "mem_usage": stats.get("gpu_0_mem_usage"),
                     "temperature": stats.get("gpu_0_temperature"),
+                    "account": str(
+                        hardware_accounts.get(name)
+                        or (self.state.sessions.get(name) or {}).get("account")
+                        or "default"
+                    ),
                 }
             )
 
@@ -337,6 +350,14 @@ class PoolMonitor:
         return {
             "updated_at": now,
             "usage": usage_dict,
+            "accounts": {
+                name: {
+                    "balance": float(entry.balance),
+                    "usage_rate": float(entry.usage_rate),
+                    "active_assignments": int(entry.active_assignments),
+                }
+                for name, entry in (account_usages or {}).items()
+            },
             "workers": {row["name"]: row for row in rows},
             "idle_burn_cu_hr": round(idle_burn, 2),
             "pool": {
@@ -610,6 +631,16 @@ class PoolMonitor:
         entries.append(
             scalar("Colab / Usage Rate (CU/hr)", "idle_burn", telemetry["idle_burn_cu_hr"])
         )
+        accounts = telemetry.get("accounts") or {}
+        if len(accounts) > 1:
+            for name, entry in accounts.items():
+                entries.append(scalar("Colab / Balance (CU)", f"acct:{name}", entry["balance"]))
+                entries.append(
+                    scalar("Colab / Usage Rate (CU/hr)", f"acct:{name}", entry["usage_rate"])
+                )
+                entries.append(
+                    scalar("Pool / Active Assignments", f"acct:{name}", entry["active_assignments"])
+                )
         entries.append(scalar("Pool / Utilization (%)", "slot_busy_pct", pool["slot_busy_pct"]))
         for key in ("avg_gpu_util_pct", "avg_power_tdp_pct"):
             if pool.get(key) is not None:

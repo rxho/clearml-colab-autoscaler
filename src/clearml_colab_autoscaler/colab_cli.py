@@ -14,7 +14,7 @@ import shutil
 import signal
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .redact import redact
@@ -121,6 +121,7 @@ class ColabSession:
     hardware: str
     shape: str
     variant: str
+    account: str = "default"
 
     @property
     def is_tpu(self) -> bool:
@@ -221,10 +222,16 @@ class ColabCLI:
         colab_bin: str = "colab",
         auth_mode: str = "adc",
         create_request_timeout: float = DEFAULT_CREATE_REQUEST_TIMEOUT,
+        account_name: str = "default",
+        credentials_file: str | None = None,
+        config_path: str | None = None,
     ) -> None:
         self.colab_bin = colab_bin
         self.auth_mode = auth_mode
         self.create_request_timeout = create_request_timeout
+        self.account_name = account_name
+        self.credentials_file = credentials_file or None
+        self.config_path = config_path or None
         self._active: dict[str, subprocess.Popen[str]] = {}
         self._lock = threading.Lock()
 
@@ -236,7 +243,10 @@ class ColabCLI:
         if result.returncode != 0:
             detail = _summarize_error(result.stderr or result.stdout or "colab sessions failed")
             raise ColabTransientError(detail)
-        return parse_sessions(result.stdout)
+        return [
+            replace(session, account=self.account_name)
+            for session in parse_sessions(result.stdout)
+        ]
 
     def get_usage(self, timeout: float = DEFAULT_LIST_TIMEOUT) -> ColabUsage:
         """Current compute-unit balance and burn rate. Failures are transient."""
@@ -293,15 +303,18 @@ class ColabCLI:
         colab_python = _resolve_colab_python(self.colab_bin)
         command = (
             "import sys; from colab_cli.common import state; "
-            "state.auth_provider = sys.argv[1]; state.client.unassign(sys.argv[2])"
+            "state.auth_provider = sys.argv[1]; "
+            "state.config_path = sys.argv[3] if sys.argv[3] else state.config_path; "
+            "state.client.unassign(sys.argv[2])"
         )
         proc = subprocess.Popen(
-            [colab_python, "-c", command, self.auth_mode, endpoint_id],
+            [colab_python, "-c", command, self.auth_mode, endpoint_id, self.config_path or ""],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=self._base_env(),
             start_new_session=True,
         )
         try:
@@ -366,6 +379,13 @@ class ColabCLI:
         if proc is not None and proc.poll() is None:
             _kill_process_group(proc)
 
+    def _base_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+        if self.credentials_file:
+            env["GOOGLE_APPLICATION_CREDENTIALS"] = self.credentials_file
+        return env
+
     def _run(
         self,
         args: list[str],
@@ -374,10 +394,12 @@ class ColabCLI:
         extra_env: dict[str, str] | None = None,
         cancel_key: str | None = None,
     ) -> CommandResult:
-        cmd = [self.colab_bin, f"--auth={self.auth_mode}", *args]
-        env = os.environ.copy()
-        # Never inherit a higher assign-retry count. create_session sets 0 itself.
-        env.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+        cmd = [self.colab_bin]
+        if self.config_path:
+            Path(self.config_path).parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--config", self.config_path])
+        cmd.extend([f"--auth={self.auth_mode}", *args])
+        env = self._base_env()
         if extra_env:
             env.update(extra_env)
         proc = subprocess.Popen(

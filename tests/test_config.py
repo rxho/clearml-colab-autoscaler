@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from clearml_colab_autoscaler.config import ConfigError, ScalerConfig, load_config
+from clearml_colab_autoscaler.config import (
+    ColabAccountConfig,
+    ConfigError,
+    ScalerConfig,
+    load_config,
+)
 
 
 def write_yaml(tmp_path: Path, text: str) -> Path:
@@ -203,18 +208,14 @@ def test_tpu_tier_cannot_watch_undeclared_gpu_queues() -> None:
 def test_async_spin_up_defaults_and_env_override(tmp_path: Path) -> None:
     assert ScalerConfig().async_spin_up is True
     path = write_yaml(tmp_path, "scaler:\n  queues: [q0]\n")
-    config = load_config(
-        path, environ={"COLAB_SCALER_ASYNC_SPIN_UP": "false"}
-    )
+    config = load_config(path, environ={"COLAB_SCALER_ASYNC_SPIN_UP": "false"})
     assert config.async_spin_up is False
 
 
 def test_monitor_forward_logs_default_and_env_override(tmp_path: Path) -> None:
     assert ScalerConfig().monitor_forward_logs is True
     path = write_yaml(tmp_path, "scaler:\n  queues: [q0]\n")
-    config = load_config(
-        path, environ={"COLAB_SCALER_MONITOR_FORWARD_LOGS": "false"}
-    )
+    config = load_config(path, environ={"COLAB_SCALER_MONITOR_FORWARD_LOGS": "false"})
     assert config.monitor_forward_logs is False
 
 
@@ -244,3 +245,144 @@ def test_create_timeout_and_orphan_delay_config(tmp_path: Path) -> None:
             _make_config(create_request_timeout_seconds=value)
     with pytest.raises(ConfigError, match="orphan_cleanup_delay_seconds"):
         _make_config(orphan_cleanup_delay_seconds=-0.1)
+
+
+ACCOUNTS_YAML = (
+    "colab:\n"
+    "  accounts:\n"
+    "    - name: primary\n"
+    "      credentials_file: /etc/colab/primary/adc.json\n"
+    "      max_l4: 2\n"
+    "    - name: spare\n"
+    "      credentials_file: /etc/colab/spare/adc.json\n"
+    "      max_l4: 1\n"
+    "      max_tpu: 0\n"
+    "      priority: 3\n"
+    "scaler:\n"
+    "  queues: [q0]\n"
+    "  account_selection_policy: round_robin\n"
+)
+
+
+def test_accounts_load_from_yaml_and_resolve_isolated_stores(tmp_path: Path) -> None:
+    config = load_config(
+        write_yaml(tmp_path, ACCOUNTS_YAML),
+        environ={},
+    )
+    assert [account.name for account in config.accounts] == ["primary", "spare"]
+    assert config.account_selection_policy == "round_robin"
+    resolved = config.resolved_accounts()
+    assert resolved[1].max_l4 == 1
+    assert resolved[1].max_tpu == 0
+    assert resolved[0].max_l4 == 2
+    # Two enabled accounts with credentials never share the default store.
+    assert resolved[0].config_path == str(
+        Path(config.state_dir) / "accounts" / "primary" / "sessions.json"
+    )
+    assert resolved[0].config_path != resolved[1].config_path
+
+
+def test_single_account_resolves_to_default_without_migration(tmp_path: Path) -> None:
+    config = load_config(write_yaml(tmp_path, "scaler:\n  queues: [q0]\n"), environ={})
+    assert config.accounts == []
+    (default,) = config.resolved_accounts()
+    assert default.name == "default"
+    assert default.config_path == ""  # keeps ~/.config/colab-cli/sessions.json
+    assert default.max_l4 == config.max_account_l4
+
+    # One enabled account keeps the primary store even with credentials.
+    lone = load_config(
+        write_yaml(
+            tmp_path,
+            "colab:\n  accounts:\n    - name: primary\n"
+            "      credentials_file: /etc/colab/primary/adc.json\n",
+        ),
+        environ={},
+    )
+    assert lone.resolved_accounts()[0].config_path == ""
+    # An explicit path always wins.
+    explicit = load_config(
+        write_yaml(
+            tmp_path,
+            "colab:\n  accounts:\n    - name: primary\n"
+            "      config_path: /var/lib/primary.json\n"
+            "      credentials_file: /etc/colab/primary/adc.json\n",
+        ),
+        environ={},
+    )
+    assert explicit.resolved_accounts()[0].config_path == "/var/lib/primary.json"
+
+
+def test_accounts_json_env_override(tmp_path: Path) -> None:
+    config = load_config(
+        write_yaml(tmp_path, "scaler:\n  queues: [q0]\n"),
+        environ={
+            "COLAB_SCALER_ACCOUNTS": (
+                '[{"name": "envacc", "max_l4": 3, "max_tpu": null, "enabled": true}]'
+            ),
+            "COLAB_SCALER_ACCOUNT_SELECTION_POLICY": " Priority ",
+        },
+    )
+    assert config.account_selection_policy == "priority"
+    (account,) = config.accounts
+    assert account.name == "envacc"
+    assert account.max_l4 == 3
+    assert account.max_tpu is None
+    assert account.enabled is True
+
+
+def test_account_config_rejections(tmp_path: Path) -> None:
+    account = dict(name="a", credentials_file="/etc/colab/a.json")
+    other = dict(name="b", credentials_file="/etc/colab/b.json")
+    with pytest.raises(ConfigError, match="unknown account keys"):
+        load_config(
+            write_yaml(tmp_path, "colab:\n  accounts:\n    - {name: a, typo: 1}\n"),
+            environ={},
+        )
+    with pytest.raises(ConfigError, match="must be a string"):
+        load_config(write_yaml(tmp_path, "colab:\n  accounts:\n    - {name: 5}\n"), environ={})
+    with pytest.raises(ConfigError, match="must be an integer"):
+        load_config(
+            write_yaml(tmp_path, "colab:\n  accounts:\n    - {name: a, max_l4: 1.5}\n"),
+            environ={},
+        )
+    with pytest.raises(ConfigError, match="account_selection_policy"):
+        load_config(
+            write_yaml(tmp_path, "scaler:\n  queues: [q0]\n  account_selection_policy: x\n"),
+            environ={},
+        )
+    with pytest.raises(ConfigError, match="invalid account name"):
+        _make_config(accounts=[ColabAccountConfig(name="bad name")])
+    with pytest.raises(ConfigError, match="duplicate account name"):
+        _make_config(accounts=[ColabAccountConfig("a"), ColabAccountConfig("a")])
+    with pytest.raises(ConfigError, match="auth_mode"):
+        _make_config(accounts=[ColabAccountConfig("a", auth_mode="browser")])
+    with pytest.raises(ConfigError, match="max_tpu must be >= 0"):
+        _make_config(accounts=[ColabAccountConfig("a", max_tpu=-1)])
+    with pytest.raises(ConfigError, match="at least one Colab account must be enabled"):
+        _make_config(accounts=[ColabAccountConfig("a", enabled=False)])
+    # Both resolve to "" and would corrupt the shared default session store.
+    with pytest.raises(ConfigError, match="unique config_path"):
+        _make_config(accounts=[ColabAccountConfig("a"), ColabAccountConfig("b")])
+    with pytest.raises(ConfigError, match="unique config_path"):
+        _make_config(
+            accounts=[
+                ColabAccountConfig(config_path="/tmp/shared.json", **account),
+                ColabAccountConfig(config_path="/tmp/shared.json", **other),
+            ]
+        )
+    with pytest.raises(ConfigError, match="unique credentials_file"):
+        _make_config(
+            accounts=[
+                ColabAccountConfig("a", credentials_file="/etc/colab/a.json"),
+                ColabAccountConfig("b", credentials_file="/etc/colab/a.json"),
+            ]
+        )
+    # A disabled account never counts toward the uniqueness rules.
+    ok = _make_config(
+        accounts=[
+            ColabAccountConfig("a"),
+            ColabAccountConfig("b", enabled=False),
+        ]
+    )
+    assert [entry.name for entry in ok.resolved_accounts()] == ["a"]

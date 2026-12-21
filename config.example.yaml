@@ -30,6 +30,21 @@ colab:
   # Binary invoked as `colab --auth=adc ...`. Never wrap `colab new` in a short timeout.
   bin: colab
   auth_mode: adc
+  # Optional: manage several Google accounts in one container. Omit to run
+  # single-account exactly as before (the default CLI session store is reused).
+  # Each account needs its own ADC file; when more than one account is enabled
+  # and sets credentials_file, each gets an isolated CLI session store under
+  # state_dir/accounts/<name>/sessions.json unless config_path is given.
+  # accounts:
+  #   - name: primary
+  #     credentials_file: /etc/colab/primary/adc.json
+  #     max_l4: 2          # optional per-account L4 cap (default: max_account_l4)
+  #     max_tpu: 1         # optional per-account TPU cap (default: max_account_tpu)
+  #     priority: 0        # lower value is preferred by the `priority` policy
+  #   - name: secondary
+  #     credentials_file: /etc/colab/secondary/adc.json
+  #     max_l4: 1
+  #     enabled: true
   # Ironclad guard: spin_down refuses any session that does not start with this prefix.
   # Sibling sessions such as manual-* are never stopped.
   session_prefix: cml-colab-
@@ -52,6 +67,9 @@ colab:
 scaler:
   # Allocate independent lanes in background threads; --once stays synchronous.
   async_spin_up: true
+  # How a multi-account pool picks the account for a new runtime:
+  # highest_balance (most CU first), priority, or round_robin.
+  account_selection_policy: highest_balance
   # Keep watching briefly for endpoints that arrive after a create timeout.
   orphan_cleanup_delay_seconds: 60
   # Forward redacted warnings and lifecycle events to the monitor task console.

@@ -265,3 +265,31 @@ reuses its session snapshot to clean late-arriving exact-name or unnamed `[?]`
 orphans of the requested tier. A same-tier in-flight allocation pauses the watch;
 failed cleanup is retried until expiry, and concurrent watch registration is
 preserved. No additional session polling, sleeps, or threads are introduced.
+
+## Multi-account pool (v0.6.0)
+
+`colab.accounts` configures extra Google accounts. Each entry becomes an
+`_AccountSlot` holding its own `ColabCLI` (ADC file via `GOOGLE_APPLICATION_CREDENTIALS`
+and an isolated CLI session store via `--config`). A single `ColabPoolScaler`
+still owns queue demand and `max_workers`, so accounts never race each other into
+double spin-ups; the driver only chooses which account serves an allocation.
+
+Allocation order per tier comes from `account_selection_policy`. An account whose
+`create_session` failed for that tier is cooled down for
+`account_tier_cooldown_seconds`, which demotes it behind fresh accounts while
+keeping it as a last-resort fallback. The driver skips an account whose balance
+is below `min_cu_balance` (or `high_tier_min_cu_balance` for expensive tiers),
+whose per-account L4 or TPU cap is reached, or whose session listing failed. In
+multi-account mode a transient error on one account moves to the next account;
+in single-account mode it still aborts the attempt. A session is bound to its
+account before bootstrap, and `spin_down_worker`, keepalive, `_verify_stopped`,
+and orphan cleanup all resolve the CLI through that binding. Delayed orphan
+watches only act on sessions reported by the account that registered them.
+
+`list_all_sessions()` raises when any account cannot be listed, so a failed
+account is never mistaken for an empty one. Usage is summed across accounts for
+the pool-wide balance and also reported per account (`acct:<name>` series in the
+monitor task). The low-balance guard only blocks a multi-account pool when no
+account can pay. Session-to-account bindings persist in the state file and are
+restored on restart. With no `colab.accounts`, the driver runs exactly one
+`default` slot and keeps the previous code paths.

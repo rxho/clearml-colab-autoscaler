@@ -16,9 +16,10 @@ import logging
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from .colab_cli import ColabCLI, ColabTransientError
+from .colab_cli import ColabCLI, ColabSession, ColabTransientError
 from .redact import redact
 
 logger = logging.getLogger("clearml_colab_autoscaler.keepalive")
@@ -81,6 +82,8 @@ class KeepaliveManager:
         max_consecutive_misses: int = 2,
         failure_backoff: float = 5.0,
         join_timeout: float = 2.0,
+        cli_resolver: Callable[[str], ColabCLI] | None = None,
+        sessions_provider: Callable[[], list[ColabSession]] | None = None,
     ) -> None:
         validate_keepalive_timeouts(
             os_timeout=os_timeout,
@@ -91,6 +94,8 @@ class KeepaliveManager:
         if max_consecutive_misses < 1:
             raise ValueError("max_consecutive_misses must be >= 1")
         self.cli = cli
+        self._cli_resolver = cli_resolver
+        self._sessions_provider = sessions_provider
         self.session_prefix = session_prefix
         self.tick_sec = tick_sec
         self.rotate_sec = rotate_sec
@@ -104,6 +109,9 @@ class KeepaliveManager:
         self._stops: dict[str, threading.Event] = {}
         self._misses: dict[str, int] = {}
         self._gone: set[str] = set()
+
+    def _cli_for(self, session_name: str) -> ColabCLI:
+        return self._cli_resolver(session_name) if self._cli_resolver else self.cli
 
     def start(self, session_name: str, *, max_iterations: int | None = None) -> None:
         if not session_name.startswith(self.session_prefix):
@@ -133,7 +141,7 @@ class KeepaliveManager:
             thread = self._threads.get(session_name)
         if stop is not None:
             stop.set()
-        self.cli.cancel(f"exec:{session_name}")
+        self._cli_for(session_name).cancel(f"exec:{session_name}")
         if (
             thread is not None
             and thread.is_alive()
@@ -162,7 +170,7 @@ class KeepaliveManager:
         A transient ``colab sessions`` error is re-raised so the caller does not
         treat it as "nothing to attach" and, worse, as "everything disappeared".
         """
-        sessions = self.cli.list_sessions()
+        sessions = (self._sessions_provider or self.cli.list_sessions)()
         attached: list[str] = []
         for session in sessions:
             if session.name.startswith(self.session_prefix):
@@ -195,7 +203,7 @@ class KeepaliveManager:
                 if stop.is_set():
                     break
                 try:
-                    sessions = self.cli.list_sessions()
+                    sessions = self._cli_for(session_name).list_sessions()
                 except ColabTransientError as exc:
                     # Genuine misses are counted only after a successful listing.
                     logger.warning(
@@ -244,7 +252,7 @@ class KeepaliveManager:
             ) as handle:
                 handle.write(script)
                 path = handle.name
-            self.cli.exec_file(
+            self._cli_for(session_name).exec_file(
                 session_name,
                 path,
                 exec_timeout=self.exec_timeout,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,8 +14,9 @@ from clearml_colab_autoscaler.colab_cli import (
     ColabAllocationError,
     ColabSession,
     ColabTransientError,
+    ColabUsage,
 )
-from clearml_colab_autoscaler.config import ScalerConfig, load_config
+from clearml_colab_autoscaler.config import ColabAccountConfig, ScalerConfig, load_config
 from clearml_colab_autoscaler.driver import ColabDriver
 from clearml_colab_autoscaler.scaler import PREEMPT_REASON, ColabPoolScaler
 
@@ -153,6 +155,9 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.max_account_tpu == 1
     assert config.orphan_recovery_mode == "clone_if_progress"
     assert config.async_spin_up is True
+    # The multi-account block is commented out: single-account by default.
+    assert config.accounts == []
+    assert config.account_selection_policy == "highest_balance"
     assert config.monitor_forward_logs is True
     assert config.create_request_timeout_seconds == 300
     assert config.orphan_cleanup_delay_seconds == 60
@@ -1159,11 +1164,7 @@ def test_backoff_is_capped_by_max_alloc_backoff_seconds(tmp_path: Path) -> None:
         "consecutive_alloc_failures": 12,
         "last_spin_attempt_at": clock.t,
     }
-    payload = (
-        '{"consecutive_alloc_failures": 12, "last_spin_attempt_at": '
-        + str(clock.t)
-        + "}\n"
-    )
+    payload = '{"consecutive_alloc_failures": 12, "last_spin_attempt_at": ' + str(clock.t) + "}\n"
     (tmp_path / "state.json").write_text(payload, encoding="utf-8")
     queues = [_queue("colab-p0", [_entry(clock, "task-1", 30)])]
     scaler, cli, _api = make_scaler(tmp_path, clock, queues=queues)
@@ -1355,9 +1356,7 @@ def test_upgrade_clone_restores_org_pip_and_logs_parent_artifacts(
         requirements={"pip": org_pip, "org_pip": org_pip},
     )
     set_index = next(
-        index
-        for index, entry in enumerate(api.mock_calls)
-        if entry[0] == "tasks.set_requirements"
+        index for index, entry in enumerate(api.mock_calls) if entry[0] == "tasks.set_requirements"
     )
     enqueue_index = next(
         index for index, entry in enumerate(api.mock_calls) if entry[0] == "tasks.enqueue"
@@ -1875,8 +1874,7 @@ def _async_scaler(
     max_workers: int = 5,
 ) -> tuple[ColabPoolScaler, MagicMock]:
     entries = [
-        _queue(name, [_entry(clock, f"task-{index}", 40)])
-        for index, name in enumerate(queues)
+        _queue(name, [_entry(clock, f"task-{index}", 40)]) for index, name in enumerate(queues)
     ]
     scaler, _cli, _api = make_scaler(
         tmp_path,
@@ -1892,6 +1890,8 @@ def _async_scaler(
     scaler.config.queue_tier_fallback = qtf
     fake = MagicMock()
     scaler.driver = fake
+    fake.list_all_sessions.return_value = []
+    fake.reap_delayed_orphans.return_value = []
     return scaler, fake
 
 
@@ -2140,3 +2140,214 @@ def test_tick_reaps_late_tpu_orphan_and_releases_account_cap(tmp_path: Path) -> 
     scaler.tick()
     assert "SPIN_UP" in _kinds(scaler)
     assert cli.create_session.call_count == 2
+
+
+ACCOUNT_OPTIONS = [
+    ColabAccountConfig(name="a", credentials_file="/etc/colab/a.json", max_l4=1, max_tpu=1),
+    ColabAccountConfig(name="b", credentials_file="/etc/colab/b.json", max_l4=1, max_tpu=1),
+]
+
+
+def _multi_scaler(
+    tmp_path: Path,
+    clock: Clock,
+    queues: list[str],
+    qtf: dict[str, list[str]],
+    **overrides: object,
+) -> tuple[ColabPoolScaler, dict[str, MagicMock]]:
+    entries = [_queue(name, [_entry(clock, f"task-{name}", 40)]) for name in queues]
+    scaler, _cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=entries,
+        enable_monitor=False,
+        accounts=list(ACCOUNT_OPTIONS),
+        **overrides,
+    )
+    scaler.config.queues = queues
+    scaler.config.queue_tier_fallback = qtf
+    # make_scaler builds a single-account driver; rebuild it from the config so
+    # the accounts become real slots, then swap in mocks per account.
+    driver = ColabDriver.from_scaler_config(scaler.config, keepalive_manager=scaler.keepalive)
+    clis: dict[str, MagicMock] = {}
+    for name, slot in list(driver._accounts.items()):
+        cli = MagicMock()
+        cli.list_sessions.return_value = []
+        cli.create_session.return_value = NS(returncode=0)
+        cli.exec_file.return_value = NS(returncode=0)
+        cli.unassign_endpoint.return_value = NS(returncode=0)
+        clis[name] = cli
+        driver._accounts[name] = dataclasses_replace(slot, cli=cli)
+    scaler.driver = driver
+    driver.set_scaler(scaler)
+    # __init__ seeded bindings onto the original driver; replay them here.
+    for source in (scaler.state.sessions, scaler.state.booting):
+        for name, record in source.items():
+            if record.get("account"):
+                driver.register_session_account(name, record["account"])
+    return scaler, clis
+
+
+def test_multi_account_tick_fails_over_and_persists_routing(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, clis = _multi_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1", "tpu-p1"],
+        qtf={"gpu-mid-p1": ["L4"], "tpu-p1": ["V5E1"]},
+        max_workers=4,
+        spin_up_cooldown_seconds=30,
+    )
+    # Account a already runs its single allowed L4 and refuses TPUs.
+    existing = ColabSession("cml-colab-l4-a0", "ep-a0", "L4", "standard", "GPU", "a")
+    clis["a"].list_sessions.return_value = [existing]
+    # The long-running session is past boot grace, so it does not look like a
+    # worker that is about to cover the queued demand.
+    scaler.state.sessions[existing.name] = {
+        "created_at": clock.t - 3600,
+        "first_seen_at": clock.t - 3600,
+        "idle_since": None,
+        "draining": False,
+        "ever_online": True,
+        "offline_since": None,
+        "tier": "L4",
+        "worker_id": "",
+        "queues": ["colab-p0"],
+        "account": "a",
+    }
+    created: dict[str, list[ColabSession]] = {"a": [existing], "b": []}
+    clis["a"].create_session.side_effect = ColabAllocationError("HTTP 412")
+    clis["b"].list_sessions.side_effect = lambda: list(created["b"])
+
+    def create_b(name: str, tier: str, high_mem: bool = False) -> NS:
+        created["b"].append(
+            ColabSession(
+                name, f"ep-{name}", tier, "standard", "GPU" if tier == "L4" else "TPU", "b"
+            )
+        )
+        return NS(returncode=0)
+
+    clis["b"].create_session.side_effect = create_b
+
+    # Tick 1 sees both accounts and gets the L4 from b: a is at its cap.
+    actions = scaler.tick()
+    assert _kinds(scaler) == ["SPIN_UP"]
+    assert clis["b"].create_session.call_args.args[1] == "L4"
+    l4 = next(a.session_name for a in actions if a.kind == "SPIN_UP")
+    assert scaler.state.sessions[l4]["account"] == "b"
+    assert scaler.state.sessions["cml-colab-l4-a0"]["account"] == "a"
+    assert scaler.state.booting[l4]["account"] == "b"
+
+    # Tick 2: a answers 412 for the TPU, b serves it in the same call.
+    clock.advance(31)
+    scaler.tick()
+    tpu_actions = [a for a in scaler.last_actions if a.kind == "SPIN_UP"]
+    assert len(tpu_actions) == 1 and tpu_actions[0].queue == "tpu-p1"
+    tpu = tpu_actions[0].session_name
+    assert scaler.state.sessions[tpu]["account"] == "b"
+    assert [call.args[1] for call in clis["a"].create_session.call_args_list] == ["V5E1"]
+    assert [call.args[1] for call in clis["b"].create_session.call_args_list] == ["L4", "V5E1"]
+    assert scaler.driver.account_for_session(l4) == "b"
+    assert scaler.driver.account_for_session("cml-colab-l4-a0") == "a"
+
+    # Usage is summed across accounts and kept per account.
+    clis["a"].get_usage.return_value = ColabUsage(1.0, 2.0, 1)
+    clis["b"].get_usage.return_value = ColabUsage(40.0, 3.0, 2)
+    usage = scaler._fetch_usage(clock.t)
+    assert (usage.balance, usage.usage_rate, usage.active_assignments) == (41.0, 5.0, 3)
+    assert scaler.state.account_usage["a"]["balance"] == 1.0
+    assert scaler.state.account_usage["b"]["active_assignments"] == 2
+    scaler.state.save()
+
+    # Restart: the saved state restores session -> account routing.
+    restarted, _ = _multi_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1", "tpu-p1"],
+        qtf={"gpu-mid-p1": ["L4"], "tpu-p1": ["V5E1"]},
+        spin_up_cooldown_seconds=30,
+    )
+    assert restarted.driver.account_for_session(l4) == "b"
+    assert restarted.driver.account_for_session("cml-colab-l4-a0") == "a"
+    restarted.driver.spin_down_worker(l4)
+    assert restarted.driver._accounts["b"].cli.stop_session.called
+    restarted.driver._accounts["a"].cli.stop_session.assert_not_called()
+
+
+def test_multi_account_balance_guard_needs_only_one_paying_account(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, _clis = _multi_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1"],
+        qtf={"gpu-mid-p1": ["L4", "A100"]},
+        min_cu_balance=10.0,
+        high_tier_min_cu_balance=50.0,
+    )
+    # Aggregate reading only: the pool-wide guard applies as before.
+    scaler.state.last_usage = {"balance": 41.0, "usage_rate": 1.0, "fetched_at": clock.t}
+    kept, guard = scaler._apply_balance_guard("gpu-mid-p1", ["L4", "A100"])
+    assert guard is None and kept == ["L4"]
+
+    scaler.state.account_usage = {
+        "a": {"balance": 1.0, "usage_rate": 0.0, "active_assignments": 0, "fetched_at": clock.t},
+        "b": {"balance": 60.0, "usage_rate": 0.0, "active_assignments": 0, "fetched_at": clock.t},
+    }
+    kept, guard = scaler._apply_balance_guard("gpu-mid-p1", ["L4", "A100"])
+    assert guard is None and kept == ["L4", "A100"]
+
+    # A single poor account is skipped by the driver, not by the pool guard.
+    resource = scaler._spin_up_resource(["L4"])
+    assert resource["account_balances"] == {"a": 1.0, "b": 60.0}
+    assert resource["min_cu_balance"] == 10.0
+    assert resource["account_selection_policy"] == "highest_balance"
+
+    # Nobody can pay: block everything.
+    scaler.state.account_usage["b"]["balance"] = 2.0
+    kept, guard = scaler._apply_balance_guard("gpu-mid-p1", ["L4", "A100"])
+    assert kept == [] and guard is not None and guard.kind == "SKIP_LOW_BALANCE"
+
+
+def test_single_account_driver_ignores_account_fields(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, _cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[_queue("colab-p0")],
+        enable_monitor=False,
+    )
+    assert scaler.driver.is_multi_account is False
+    assert scaler.driver.account_names() == ["default"]
+    assert scaler.state.account_usage == {}
+    assert scaler._account_balances() == {}
+    assert scaler._spin_up_resource(["L4"])["account_balances"] == {}
+
+
+def test_multi_account_balance_guard_zero_floor_and_stale_account_ignored(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, _clis = _multi_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-high-p1"],
+        qtf={"gpu-high-p1": ["G4", "L4"]},
+        min_cu_balance=0.0,
+        high_tier_min_cu_balance=0.0,
+    )
+    scaler.state.last_usage = {"balance": -1.0, "usage_rate": 0.0, "fetched_at": clock.t}
+    scaler.state.account_usage = {
+        "a": {"balance": -1.0, "usage_rate": 0.0, "active_assignments": 0, "fetched_at": clock.t},
+        "b": {"balance": -1.0, "usage_rate": 0.0, "active_assignments": 0, "fetched_at": clock.t},
+        "removed": {
+            "balance": 999.0,
+            "usage_rate": 0.0,
+            "active_assignments": 0,
+            "fetched_at": clock.t,
+        },
+    }
+    kept, guard = scaler._apply_balance_guard("gpu-high-p1", ["G4", "L4"])
+    assert guard is None and kept == ["G4", "L4"]
+    assert set(scaler._known_account_balances()) == {"a", "b"}

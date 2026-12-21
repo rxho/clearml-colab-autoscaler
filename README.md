@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-v0.5.2: unit-tested and dry-run verified against ClearML Server 2.4+. Adds non-blocking per-lane asynchronous spin-up: slow Colab allocations no longer stall unrelated lanes, recovery, or telemetry, while `--once` remains synchronous. Session metadata is thread-safe and each worker is reconciled on the main thread. Redacted warnings and lifecycle logs are forwarded to the `DevOps / Colab Pool Monitor` console (`monitor_forward_logs`, default on). Failed `colab new` calls also diff endpoint snapshots and clean up only matching newly created named or unnamed `[?]` orphans. Colab create requests now default to a 300-second HTTP timeout, and a 60-second delayed watch reaps late-arriving orphans using existing tick snapshots without racing same-tier allocations. Also adds native Colab TPU queue support (`V5E1` / `V6E1`, strictly isolated from GPU queues so CUDA work never lands on TPUs and vice versa, `--tpu` provisioning, `--cpu-only` agent launch with `PJRT_DEVICE=TPU`, account-wide TPU capping) and artifact-preserving orphan recovery: a task found running on a lost or evicted worker is stopped and cloned (`new_task_parent=<old_id>`, `org_pip` restored) when it has artifacts or iterations, so mid-run evictions never wipe checkpoints. See [Architecture](docs/architecture.md).
+v0.6.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds non-blocking per-lane asynchronous spin-up: slow Colab allocations no longer stall unrelated lanes, recovery, or telemetry, while `--once` remains synchronous. Session metadata is thread-safe and each worker is reconciled on the main thread. Redacted warnings and lifecycle logs are forwarded to the `DevOps / Colab Pool Monitor` console (`monitor_forward_logs`, default on). Failed `colab new` calls also diff endpoint snapshots and clean up only matching newly created named or unnamed `[?]` orphans. Colab create requests now default to a 300-second HTTP timeout, and a 60-second delayed watch reaps late-arriving orphans using existing tick snapshots without racing same-tier allocations. Also adds native Colab TPU queue support (`V5E1` / `V6E1`, strictly isolated from GPU queues so CUDA work never lands on TPUs and vice versa, `--tpu` provisioning, `--cpu-only` agent launch with `PJRT_DEVICE=TPU`, account-wide TPU capping) and artifact-preserving orphan recovery: a task found running on a lost or evicted worker is stopped and cloned (`new_task_parent=<old_id>`, `org_pip` restored) when it has artifacts or iterations, so mid-run evictions never wipe checkpoints. See [Architecture](docs/architecture.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 
@@ -21,6 +21,7 @@ The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the pub
 - Optional GPU upgrade (`enable_gpu_upgrade`, default off) acquires the larger runtime first, then clones a `migratable` task. It never calls `tasks.reset` and never stops the source until the clone is running.
 - Drains workers at `max_worker_age_hours` (default 15) without killing a running task. The VM stops as soon as it is idle, and any task the worker dequeued during the shutdown race is stopped, reset, and requeued automatically.
 - Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models, and a blocked queue never preempts a worker from the other accelerator family.
+- Native multi-account pools (`colab.accounts`, optional): one scaler reconciles slots across every configured Google account, so there are no double spin-ups. Each account has its own ADC file (`credentials_file` -> `GOOGLE_APPLICATION_CREDENTIALS`) and an isolated `google-colab-cli` session store (`--config`). Allocation fails over to the next account on HTTP 412/503, per-account L4/TPU caps, account-tier cooldowns, or low CU balance, choosing accounts by `account_selection_policy` (`highest_balance`, `priority`, or `round_robin`). Create, bootstrap, keepalive, stop, and orphan cleanup are always routed to the owning account. Omitting `colab.accounts` keeps single-account behavior unchanged.
 - Redacted runtime log forwarding sends warnings, errors, and key lifecycle events to the persistent monitor task console; noisy per-tick messages and monitor self-logs are excluded.
 - Post-create orphan cleanup uses pre/post endpoint snapshots and unassigns only new same-tier `[?]` endpoints (or stops the exact newly named session), never siblings or other tiers.
 - Non-blocking per-lane spin-up (`async_spin_up`, default on) launches independent GPU and TPU lanes concurrently without blocking reconciliation. `--once` stays synchronous, and shutdown never kills an in-flight Colab allocation.
@@ -69,6 +70,37 @@ defaults 5 GB / 5% in foreground mode). On a resident machine with tight disk,
 set the env vars the worker bootstrap already injects
 (`CLEARML_DATA_CACHE_ROOT`, `CLEARML_DATA_MOUNT_ROOT`) so every process shares
 one cache.
+
+## Multiple Colab accounts
+
+Create one ADC file per Google account and mount each read-only:
+
+```bash
+CLOUDSDK_CONFIG=/tmp/gcloud-acct2 gcloud auth application-default login \
+  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
+# repeat per account with a distinct CLOUDSDK_CONFIG directory so accounts do
+# not overwrite each other; copy each application_default_credentials.json to
+# its mounted path.
+```
+
+```yaml
+colab:
+  accounts:
+    - name: primary
+      credentials_file: /etc/colab/primary/adc.json
+      max_l4: 2
+    - name: secondary
+      credentials_file: /etc/colab/secondary/adc.json
+      max_l4: 1
+scaler:
+  account_selection_policy: highest_balance
+```
+
+Account names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`. With more than one
+enabled account, each account that sets `credentials_file` gets its own session
+store under `state_dir/accounts/<name>/sessions.json` unless `config_path` is
+set; enabled accounts may never share a session store or a credentials file.
+`COLAB_SCALER_ACCOUNTS` accepts the same list as JSON.
 
 ## Requirements
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -14,6 +15,18 @@ import yaml
 from .colab_cli import is_tpu_tier
 from .keepalive import validate_keepalive_timeouts
 from .redact import register_secrets
+
+
+@dataclass(frozen=True)
+class ColabAccountConfig:
+    name: str
+    credentials_file: str = ""
+    config_path: str = ""
+    auth_mode: str = ""
+    max_l4: int | None = None
+    max_tpu: int | None = None
+    priority: int = 0
+    enabled: bool = True
 
 
 class ConfigError(ValueError):
@@ -38,6 +51,8 @@ _FIELD_NAMES = {
     "tags",
     "colab_bin",
     "auth_mode",
+    "accounts",
+    "account_selection_policy",
     "session_prefix",
     "workers_prefix",
     "resource_name",
@@ -137,6 +152,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "bin": "colab_bin",
         "colab_bin": "colab_bin",
         "auth_mode": "auth_mode",
+        "accounts": "accounts",
         "session_prefix": "session_prefix",
         "resource_name": "resource_name",
         "tier_fallback": "tier_fallback",
@@ -190,6 +206,7 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "tier_cu_per_hour": "tier_cu_per_hour",
         "orphan_recovery_mode": "orphan_recovery_mode",
         "async_spin_up": "async_spin_up",
+        "account_selection_policy": "account_selection_policy",
         "orphan_cleanup_delay_seconds": "orphan_cleanup_delay_seconds",
         "monitor_forward_logs": "monitor_forward_logs",
         "state_dir": "state_dir",
@@ -297,6 +314,7 @@ class ScalerConfig:
 
     colab_bin: str = "colab"
     auth_mode: str = "adc"
+    accounts: list[ColabAccountConfig] = field(default_factory=list)
     session_prefix: str = "cml-colab-"
     workers_prefix: str = "cml-colab"
     resource_name: str = "gpu"
@@ -328,6 +346,7 @@ class ScalerConfig:
     enable_gpu_upgrade: bool = False
     orphan_recovery_mode: str = "clone_if_progress"
     async_spin_up: bool = True
+    account_selection_policy: str = "highest_balance"
     orphan_cleanup_delay_seconds: float = 60.0
     monitor_forward_logs: bool = True
     upgrade_queue: str = "gpu-upgrade"
@@ -379,7 +398,72 @@ class ScalerConfig:
 
     state_dir: str = "/var/lib/clearml-colab-autoscaler"
 
+    def resolved_accounts(self) -> list[ColabAccountConfig]:
+        if not self.accounts:
+            return [
+                ColabAccountConfig(
+                    name="default",
+                    auth_mode=self.auth_mode,
+                    max_l4=self.max_account_l4,
+                    max_tpu=self.max_account_tpu,
+                )
+            ]
+        enabled = [account for account in self.accounts if account.enabled]
+        resolved: list[ColabAccountConfig] = []
+        for account in enabled:
+            config_path = account.config_path.strip()
+            if not config_path and len(enabled) > 1 and account.credentials_file.strip():
+                config_path = str(
+                    Path(self.state_dir) / "accounts" / account.name / "sessions.json"
+                )
+            resolved.append(
+                ColabAccountConfig(
+                    name=account.name,
+                    credentials_file=account.credentials_file.strip(),
+                    config_path=config_path,
+                    auth_mode=(account.auth_mode or self.auth_mode).strip().lower(),
+                    max_l4=self.max_account_l4 if account.max_l4 is None else int(account.max_l4),
+                    max_tpu=(
+                        self.max_account_tpu
+                        if account.max_tpu is None
+                        else int(account.max_tpu)
+                    ),
+                    priority=account.priority,
+                    enabled=True,
+                )
+            )
+        return resolved
+
     def validate(self) -> None:
+        self.account_selection_policy = self.account_selection_policy.strip().lower()
+        if self.account_selection_policy not in {"highest_balance", "priority", "round_robin"}:
+            raise ConfigError(
+                "account_selection_policy must be highest_balance, priority, or round_robin"
+            )
+        if self.accounts:
+            names: set[str] = set()
+            for account in self.accounts:
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", account.name):
+                    raise ConfigError(f"invalid account name: {account.name!r}")
+                if account.name in names:
+                    raise ConfigError(f"duplicate account name: {account.name}")
+                names.add(account.name)
+                if account.auth_mode and account.auth_mode.strip().lower() not in {"adc", "oauth2"}:
+                    raise ConfigError(f"account {account.name} auth_mode must be adc or oauth2")
+                for label, value in (("max_l4", account.max_l4), ("max_tpu", account.max_tpu)):
+                    if value is not None and value < 0:
+                        raise ConfigError(f"account {account.name} {label} must be >= 0")
+            resolved = self.resolved_accounts()
+            if not resolved:
+                raise ConfigError("at least one Colab account must be enabled")
+            config_paths = [account.config_path for account in resolved]
+            if len(config_paths) != len(set(config_paths)):
+                raise ConfigError("enabled accounts must use unique config_path values")
+            credentials = [
+                account.credentials_file for account in resolved if account.credentials_file
+            ]
+            if len(credentials) != len(set(credentials)):
+                raise ConfigError("enabled accounts must use unique credentials_file values")
         if not self.session_prefix or ":" in self.session_prefix or "/" in self.session_prefix:
             raise ConfigError("session_prefix must be non-empty and must not contain ':' or '/'")
         if not self.workers_prefix or ":" in self.workers_prefix or "/" in self.workers_prefix:
@@ -656,6 +740,39 @@ def _coerce(field_name: str, value: Any) -> Any:
         if not isinstance(parsed, Mapping):
             raise ConfigError(f"{field_name} must be a mapping or JSON object")
         return dict(parsed)
+    if field_name == "accounts":
+        try:
+            entries = json.loads(value) if isinstance(value, str) else value
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("accounts must be a list or JSON array") from exc
+        if not isinstance(entries, (list, tuple)):
+            raise ConfigError("accounts must be a list or JSON array")
+        allowed = set(ColabAccountConfig.__dataclass_fields__)
+        parsed_accounts: list[ColabAccountConfig] = []
+        for entry in entries:
+            if isinstance(entry, ColabAccountConfig):
+                parsed_accounts.append(entry)
+                continue
+            if not isinstance(entry, Mapping):
+                raise ConfigError("each account must be a mapping")
+            unknown = set(entry) - allowed
+            if unknown:
+                raise ConfigError(f"unknown account keys: {', '.join(sorted(map(str, unknown)))}")
+            values = dict(entry)
+            for key in ("name", "credentials_file", "config_path", "auth_mode"):
+                if key in values and not isinstance(values[key], str):
+                    raise ConfigError(f"account {key} must be a string")
+            if "name" not in values:
+                raise ConfigError("account name is required")
+            for key in ("max_l4", "max_tpu", "priority"):
+                if key in values and values[key] is not None:
+                    item = values[key]
+                    if isinstance(item, bool) or not isinstance(item, int):
+                        raise ConfigError(f"account {key} must be an integer")
+            if "enabled" in values and not isinstance(values["enabled"], bool):
+                raise ConfigError("account enabled must be a boolean")
+            parsed_accounts.append(ColabAccountConfig(**values))
+        return parsed_accounts
     if text.startswith("list[") or annotation in {"list[str]", list[str]}:
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]

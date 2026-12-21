@@ -323,7 +323,7 @@ def test_unassign_endpoint_uses_sibling_python(
     assert command[0] == str(python)
     assert command[1:3] == ["-c", command[2]]
     assert "state.client.unassign(sys.argv[2])" in command[2]
-    assert command[-2:] == ["adc", "ep.safe-1"]
+    assert command[-3:] == ["adc", "ep.safe-1", ""]  # no --config for default store
     assert seen["kwargs"]["start_new_session"] is True
     assert proc.communicate_timeouts == [DEFAULT_STOP_TIMEOUT]
 
@@ -370,3 +370,70 @@ def test_create_request_timeout_is_allocation_failure(
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
     with pytest.raises(ColabAllocationError, match="timed out"):
         ColabCLI().create_session("cml-colab-v5e1-a1", "V5E1")
+
+
+def test_cli_routes_credentials_and_config_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("COLAB_CLI_REQUEST_TIMEOUT", raising=False)
+    seen: dict[str, object] = {}
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return FakeProc(stdout="[s1] ep1 | Hardware: L4 | Shape: standard | Variant: GPU\n")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    store = tmp_path / "accounts" / "second" / "sessions.json"
+    cli = ColabCLI(
+        account_name="second",
+        credentials_file="/etc/colab/second/adc.json",
+        config_path=str(store),
+    )
+    sessions = cli.list_sessions()
+    assert seen["cmd"][:4] == ["colab", "--config", str(store), "--auth=adc"]
+    assert store.parent.is_dir()
+    env = seen["env"]
+    assert env["GOOGLE_APPLICATION_CREDENTIALS"] == "/etc/colab/second/adc.json"
+    assert "COLAB_CLI_ASSIGN_RETRIES" not in env
+    assert [session.account for session in sessions] == ["second"]
+
+    # Legacy constructor: no --config, no credential override.
+    legacy = ColabCLI()
+    legacy.list_sessions()
+    assert seen["cmd"][:2] == ["colab", "--auth=adc"]  # type: ignore[index]
+    assert "GOOGLE_APPLICATION_CREDENTIALS" not in seen["env"]  # type: ignore[operator]
+
+
+def test_unassign_endpoint_authenticates_as_owning_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / "venv" / "bin"
+    tools.mkdir(parents=True)
+    (tools / "colab").write_text("tool", encoding="utf-8")
+    (tools / "python").write_text("python", encoding="utf-8")
+    link = tmp_path / "colab"
+    link.symlink_to(tools / "colab")
+    seen: dict[str, object] = {}
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return FakeProc(code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    store = str(tmp_path / "accounts" / "second" / "sessions.json")
+    ColabCLI(
+        colab_bin=str(link),
+        account_name="second",
+        credentials_file="/etc/colab/second/adc.json",
+        config_path=store,
+    ).unassign_endpoint("ep-1")
+    command = seen["cmd"]
+    assert command[0] == str(tools / "python")  # type: ignore[index]
+    assert command[-3:] == ["adc", "ep-1", store]  # type: ignore[index]
+    assert "state.config_path = sys.argv[3] if sys.argv[3] else state.config_path" in str(
+        command[2]
+    )
+    env = seen["env"]
+    assert env["GOOGLE_APPLICATION_CREDENTIALS"] == "/etc/colab/second/adc.json"  # type: ignore[index]

@@ -1,5 +1,6 @@
 """ClearML CloudDriver plugin and Colab GPU pool autoscaler."""
 
+from .config import ColabAccountConfig
 from .dataset_cache import (
     DatasetCache,
     DatasetSpec,
@@ -10,12 +11,13 @@ from .dataset_cache import (
 )
 from .migration import MigrationHelper
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 __all__ = [
     "DatasetCache",
     "DatasetSpec",
     "HydrationResult",
+    "ColabAccountConfig",
     "InsufficientDiskSpaceError",
     "MigrationHelper",
     "declare_datasets",

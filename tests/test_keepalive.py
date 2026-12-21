@@ -144,3 +144,41 @@ def test_keepalive_refuses_unmanaged_session() -> None:
     manager = _manager(MagicMock())
     with pytest.raises(ValueError, match="manual-l4"):
         manager.start("manual-l4")
+
+
+def test_cli_resolver_routes_each_session_to_its_account() -> None:
+    fallback = MagicMock()
+    first = MagicMock()
+    second = MagicMock()
+    first.exec_file.return_value = CommandResult(0, "ok", "")
+    first.list_sessions.return_value = [MANAGED]
+    other = "cml-colab-t4-def456"
+    clis = {MANAGED.name: first, other: second}
+    listed = [MANAGED, ColabSession(other, "ep2", "T4", "standard", "GPU")]
+    manager = _manager(
+        fallback,
+        cli_resolver=lambda name: clis[name],
+        sessions_provider=lambda: list(listed),
+    )
+    # reconcile() lists through the provider; heartbeats go to each owner.
+    assert sorted(manager.reconcile()) == [MANAGED.name, other]
+    manager.stop_all()
+    assert first.exec_file.call_count == 1
+    assert first.exec_file.call_args.args[0] == MANAGED.name
+    assert second.exec_file.call_args.args[0] == other
+    fallback.list_sessions.assert_not_called()
+    assert manager._cli_for(MANAGED.name) is first
+    assert manager._cli_for(other) is second
+    second.cancel.assert_called_once_with(f"exec:{other}")
+    first.cancel.assert_called_once_with(f"exec:{MANAGED.name}")
+    for name in clis:
+        _join(manager, name)
+
+    # A full loop iteration also lists sessions through the owning CLI.
+    single = _manager(fallback, cli_resolver=lambda name: clis[name], failure_backoff=0.0)
+    listed_before = first.list_sessions.call_count
+    single.start(MANAGED.name, max_iterations=1)
+    _join(single, MANAGED.name)
+    assert first.list_sessions.call_count == listed_before + 1
+    fallback.exec_file.assert_not_called()
+    fallback.list_sessions.assert_not_called()

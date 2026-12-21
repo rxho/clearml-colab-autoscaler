@@ -22,7 +22,8 @@ import shlex
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,10 @@ from .colab_cli import (
     ColabCLI,
     ColabSession,
     ColabTransientError,
+    ColabUsage,
     is_tpu_tier,
 )
+from .config import ColabAccountConfig
 from .keepalive import KeepaliveManager
 from .redact import redact, register_secrets
 
@@ -281,6 +284,19 @@ class _OrphanWatch:
     tier: str
     before_endpoints: frozenset[str]
     expires_at: float
+    account: str = "default"
+
+
+@dataclass(frozen=True)
+class _AccountSlot:
+    name: str
+    cli: ColabCLI
+    max_l4: int
+    max_tpu: int
+    priority: int
+
+
+_DRIVER_HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 
 
 @attr.s
@@ -304,6 +320,9 @@ class ColabDriver(CloudDriver):
     create_request_timeout_seconds = attr.ib(default=DEFAULT_CREATE_REQUEST_TIMEOUT)
     orphan_cleanup_delay_seconds = attr.ib(default=60.0)
     clock = attr.ib(default=None)
+    accounts = attr.ib(factory=list)
+    account_selection_policy = attr.ib(default="highest_balance")
+    account_tier_cooldown_seconds = attr.ib(default=120.0)
     queue_tier_fallback = attr.ib(factory=dict)
     queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
     cli = attr.ib(default=None)
@@ -357,17 +376,59 @@ class ColabDriver(CloudDriver):
         self._metadata_by_session: dict[str, dict[str, Any]] = {}
         self._pending_orphan_watches: list[_OrphanWatch] = []
         self._clock = self.clock or time.time
+        self._session_accounts: dict[str, str] = {}
+        self._account_tier_cooldown: dict[tuple[str, str], float] = {}
+        self._rr_cursor = 0
         self.last_stop_verified = False
         register_secrets(self.secret_key, self.git_pass, self.auth_token)
-        if self.cli is None:
-            self.cli = ColabCLI(
-                colab_bin=self.colab_bin,
-                auth_mode=self.auth_mode,
-                create_request_timeout=self.create_request_timeout_seconds,
-            )
+        self._explicit_accounts = bool(self.accounts)
+        self._accounts: dict[str, _AccountSlot] = {}
+        for index, account in enumerate(self.accounts):
+            if not isinstance(account, ColabAccountConfig | _AccountSlot):
+                raise TypeError(f"unsupported Colab account entry: {account!r}")
+            if isinstance(account, _AccountSlot):
+                slot = account
+            else:
+                slot = _AccountSlot(
+                    name=account.name,
+                    cli=ColabCLI(
+                        colab_bin=self.colab_bin,
+                        auth_mode=account.auth_mode or self.auth_mode,
+                        create_request_timeout=self.create_request_timeout_seconds,
+                        account_name=account.name,
+                        credentials_file=account.credentials_file or None,
+                        config_path=account.config_path or None,
+                    ),
+                    max_l4=int(
+                        account.max_l4
+                        if account.max_l4 is not None
+                        else self.max_account_l4
+                    ),
+                    max_tpu=int(
+                        account.max_tpu if account.max_tpu is not None else self.max_account_tpu
+                    ),
+                    priority=int(account.priority),
+                )
+            self._accounts[slot.name] = slot
+            if index == 0 and self.cli is None:
+                self.cli = slot.cli
+        if not self._accounts:
+            if self.cli is None:
+                self.cli = ColabCLI(
+                    colab_bin=self.colab_bin,
+                    auth_mode=self.auth_mode,
+                    create_request_timeout=self.create_request_timeout_seconds,
+                )
+            self._accounts = {
+                "default": _AccountSlot(
+                    "default", self.cli, int(self.max_account_l4), int(self.max_account_tpu), 0
+                )
+            }
         if self.keepalive_manager is None:
             self.keepalive_manager = KeepaliveManager(
                 self.cli,
+                cli_resolver=self.cli_for_session,
+                sessions_provider=self.list_all_sessions,
                 session_prefix=self.session_prefix,
                 tick_sec=self.keepalive_tick_seconds,
                 rotate_sec=self.keepalive_rotate_seconds,
@@ -392,6 +453,145 @@ class ColabDriver(CloudDriver):
             return scaler_logger
         return logger
 
+    # -- multi-account plumbing -------------------------------------------
+
+    def _slots(self) -> list[_AccountSlot]:
+        slots = list(self._accounts.values())
+        if not self._explicit_accounts:
+            # Legacy single-account drivers keep working when tests or callers
+            # swap ``driver.cli`` after construction.
+            slots = [replace(slot, cli=self.cli) for slot in slots]
+        return slots
+
+    @property
+    def is_multi_account(self) -> bool:
+        return len(self._accounts) > 1
+
+    def account_names(self) -> list[str]:
+        return list(self._accounts)
+
+    def cli_for_account(self, account_name: str) -> ColabCLI:
+        for slot in self._slots():
+            if slot.name == account_name:
+                return slot.cli
+        return self.cli
+
+    def cli_for_session(self, session_name: str) -> ColabCLI:
+        return self.cli_for_account(self.account_for_session(session_name))
+
+    def account_for_session(self, session_name: str) -> str:
+        default_name = next(iter(self._accounts), "default")
+        with self._meta_lock:
+            return self._session_accounts.get(session_name, default_name)
+
+    def register_session_account(self, session_name: str, account_name: str) -> None:
+        if not session_name or session_name.strip() == "?":
+            return
+        with self._meta_lock:
+            self._session_accounts[session_name] = account_name
+
+    def list_all_sessions(self) -> list[ColabSession]:
+        slots = self._slots()
+
+        def fetch(slot: _AccountSlot) -> list[ColabSession]:
+            try:
+                return slot.cli.list_sessions()
+            except ColabTransientError as exc:
+                # A failed account must never look like "zero sessions".
+                raise ColabTransientError(f"account {slot.name}: {exc}") from exc
+
+        if len(slots) == 1:
+            listed = [fetch(slots[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(slots))) as pool:
+                # map() yields in submission order and re-raises the first
+                # failure, so one unreachable account fails the whole call.
+                listed = [list(items) for items in pool.map(fetch, slots)]
+        combined: list[ColabSession] = []
+        for slot, sessions in zip(slots, listed, strict=True):
+            for session in sessions:
+                self.register_session_account(session.name, slot.name)
+                if session.account != slot.name:
+                    session = replace(session, account=slot.name)
+                combined.append(session)
+        return combined
+
+    def get_all_usage(self) -> dict[str, ColabUsage]:
+        slots = self._slots()
+
+        def fetch(slot: _AccountSlot) -> tuple[str, ColabUsage | None, str | None]:
+            try:
+                return slot.name, slot.cli.get_usage(), None
+            except Exception as exc:
+                return slot.name, None, redact(str(exc))
+
+        if len(slots) == 1:
+            results = [fetch(slots[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(slots))) as pool:
+                results = list(pool.map(fetch, slots))
+        usages: dict[str, ColabUsage] = {}
+        for name, usage, error in results:
+            if usage is None:
+                self.logger.warning("usage unavailable for account %s: %s", name, error or "")
+                continue
+            usages[name] = usage
+        return usages
+
+    def _note_account_tier_failure(self, account_name: str, tier: str) -> None:
+        with self._meta_lock:
+            self._account_tier_cooldown[(account_name, tier.upper())] = (
+                self._clock() + self.account_tier_cooldown_seconds
+            )
+
+    def _clear_account_tier_failure(self, account_name: str, tier: str) -> None:
+        with self._meta_lock:
+            self._account_tier_cooldown.pop((account_name, tier.upper()), None)
+
+    def _ordered_accounts(
+        self,
+        healthy_slots: list[_AccountSlot],
+        tier: str,
+        account_balances: dict[str, float],
+        policy: str,
+        now: float,
+        *,
+        active_counts: dict[str, int] | None = None,
+        rr_cursor: int = 0,
+    ) -> list[_AccountSlot]:
+        with self._meta_lock:
+            cooling = {
+                name
+                for (name, cooling_tier), until in self._account_tier_cooldown.items()
+                if cooling_tier == tier.upper() and until > now
+            }
+        cursor = (
+            rr_cursor % len(healthy_slots)
+            if (policy == "round_robin" and healthy_slots)
+            else 0
+        )
+        rotated = healthy_slots[cursor:] + healthy_slots[:cursor]
+        indices = {name: index for index, name in enumerate(self._accounts)}
+        live_counts = active_counts or {}
+
+        def sort_key(slot: _AccountSlot) -> tuple:
+            managed = int(live_counts.get(slot.name, 0))
+            tie_break = (slot.priority, managed, indices.get(slot.name, 0))
+            if policy == "priority":
+                return (slot.name in cooling, *tie_break)
+            if policy == "round_robin":
+                return (slot.name in cooling, 0)
+            balance = account_balances.get(slot.name)
+            # Unknown balances sort after every known reading, including zero.
+            return (
+                slot.name in cooling,
+                0 if balance is not None else 1,
+                -(balance or 0.0),
+                *tie_break,
+            )
+
+        return sorted(rotated, key=sort_key)
+
     def spin_up_worker(
         self,
         resource: dict,
@@ -400,116 +600,248 @@ class ColabDriver(CloudDriver):
         task_id: str,
     ) -> str | None:
         tiers = self.resolve_tiers(resource)
-        try:
-            sessions = self.cli.list_sessions()
-        except ColabTransientError:
-            self.logger.error(
-                "refusing to allocate: colab sessions failed, L4 cap is unknown"
+        multi = self.is_multi_account
+        account_balances: dict[str, float] = dict(resource.get("account_balances") or {})
+        min_cu_balance = float(resource.get("min_cu_balance") or 0.0)
+        high_tier_min_cu_balance = float(resource.get("high_tier_min_cu_balance") or 0.0)
+        policy = str(resource.get("account_selection_policy") or self.account_selection_policy)
+        before_endpoints: dict[str, set[str]] = {}
+        active_l4: dict[str, int] = {}
+        active_tpu: dict[str, int] = {}
+        active_managed: dict[str, int] = {}
+        existing: set[str] = set()
+        healthy: list[_AccountSlot] = []
+        first_transient: ColabTransientError | None = None
+        for slot in self._slots():
+            try:
+                sessions = slot.cli.list_sessions()
+            except ColabTransientError as exc:
+                self.logger.error(
+                    "refusing to allocate on account %s: colab sessions failed, cap is unknown",
+                    slot.name,
+                )
+                if first_transient is None:
+                    first_transient = exc
+                continue
+            healthy.append(slot)
+            before_endpoints[slot.name] = {
+                session.endpoint_id for session in sessions if session.endpoint_id
+            }
+            active_l4[slot.name] = _count_l4(sessions)
+            active_tpu[slot.name] = _count_tpu(sessions)
+            active_managed[slot.name] = sum(
+                1 for session in sessions if session.name.startswith(self.session_prefix)
             )
-            raise
-        before_endpoints = {session.endpoint_id for session in sessions if session.endpoint_id}
-        active_l4 = _count_l4(sessions)
-        active_tpu = _count_tpu(sessions)
-        existing = {session.name for session in sessions}
+            for session in sessions:
+                existing.add(session.name)
+                self.register_session_account(session.name, slot.name)
+        if not healthy:
+            self.logger.error("refusing to allocate: colab sessions failed, cap is unknown")
+            raise first_transient  # type: ignore[misc]
         configured_high_mem = resource.get("high_mem_tiers") or self.high_mem_tiers
         high_mem_tiers = {tier.upper() for tier in configured_high_mem}
-        cap = int(resource.get("max_account_l4", self.max_account_l4))
-        tpu_cap = int(resource.get("max_account_tpu", self.max_account_tpu))
-
+        last_transient: ColabTransientError | None = None
+        non_transient_failure = False
+        now = self._clock()
+        rr_cursor = 0
+        if policy == "round_robin" and healthy:
+            with self._meta_lock:
+                rr_cursor = self._rr_cursor
+                self._rr_cursor += 1
         for tier in tiers:
-            if tier.upper() == "L4" and active_l4 >= cap:
-                self.logger.info(
-                    "skipping L4: active L4 sessions %s >= max_account_l4 %s",
-                    active_l4,
-                    cap,
-                )
-                continue
-            if is_tpu_tier(tier) and active_tpu >= tpu_cap:
-                self.logger.info(
-                    "skipping %s: active TPU sessions %s >= max_account_tpu %s",
-                    tier,
-                    active_tpu,
-                    tpu_cap,
-                )
-                continue
-            session_name = self.make_session_name(tier, existing)
-            worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
-            high_mem = (not is_tpu_tier(tier)) and (tier.upper() in high_mem_tiers)
-            try:
-                self.cli.create_session(session_name, tier, high_mem=high_mem)
-            except ColabTransientError:
-                cleaned = self._cleanup_post_create_orphan(
-                    session_name=session_name, tier=tier, before_endpoints=before_endpoints
-                )
-                self._watch_delayed_orphan(session_name, tier, before_endpoints, cleaned)
-                raise
-            except Exception as exc:
-                cleaned = self._cleanup_post_create_orphan(
-                    session_name=session_name, tier=tier, before_endpoints=before_endpoints
-                )
-                self._watch_delayed_orphan(session_name, tier, before_endpoints, cleaned)
-                if _is_allocation_failure(exc):
+            want_tier = tier.upper()
+            ordered = self._ordered_accounts(
+                healthy,
+                want_tier,
+                account_balances,
+                policy,
+                now,
+                active_counts=active_managed,
+                rr_cursor=rr_cursor,
+            )
+            for slot in ordered:
+                balance = account_balances.get(slot.name)
+                if balance is not None:
+                    if min_cu_balance > 0 and balance < min_cu_balance:
+                        self.logger.info(
+                            "skipping %s on account %s: balance %.2f CU < min_cu_balance %.2f",
+                            tier,
+                            slot.name,
+                            balance,
+                            min_cu_balance,
+                        )
+                        continue
+                    if (
+                        high_tier_min_cu_balance > 0
+                        and want_tier in _DRIVER_HIGH_COST_TIERS
+                        and balance < high_tier_min_cu_balance
+                    ):
+                        self.logger.info(
+                            "skipping %s on account %s: balance %.2f CU < "
+                            "high_tier_min_cu_balance %.2f",
+                            tier,
+                            slot.name,
+                            balance,
+                            high_tier_min_cu_balance,
+                        )
+                        continue
+                cap = slot.max_l4
+                tpu_cap = slot.max_tpu
+                if not multi:
+                    cap = int(resource.get("max_account_l4", cap))
+                    tpu_cap = int(resource.get("max_account_tpu", tpu_cap))
+                if want_tier == "L4" and active_l4[slot.name] >= cap:
                     self.logger.info(
-                        "allocation failed for tier %s (%s); trying next tier",
-                        tier,
-                        redact(str(exc)),
+                        "skipping L4%s: active L4 sessions %s >= max_account_l4 %s",
+                        f" on account {slot.name}" if multi else "",
+                        active_l4[slot.name],
+                        cap,
                     )
                     continue
-                self.logger.error(
-                    "colab new failed for tier %s: %s",
-                    tier,
-                    redact(str(exc)),
-                )
-                return None
-            queues = self.resolve_queues_for_tier(resource, tier, queue_name)
-            try:
-                self._bootstrap(
-                    session_name=session_name,
-                    worker_id=worker_id,
-                    tier=tier,
-                    queues=queues,
-                    task_id=task_id or "",
-                )
-            except Exception as exc:
-                self.logger.error(
-                    "bootstrap failed for %s: %s",
-                    session_name,
-                    redact(str(exc)),
-                )
-                try:
-                    self.spin_down_worker(session_name)
-                except Exception as cleanup_exc:
-                    self.logger.error(
-                        "failed to clean up %s after bootstrap error: %s",
-                        session_name,
-                        redact(str(cleanup_exc)),
+                if is_tpu_tier(tier) and active_tpu[slot.name] >= tpu_cap:
+                    self.logger.info(
+                        "skipping %s%s: active TPU sessions %s >= max_account_tpu %s",
+                        tier,
+                        f" on account {slot.name}" if multi else "",
+                        active_tpu[slot.name],
+                        tpu_cap,
                     )
-                if isinstance(exc, ColabTransientError):
-                    raise
-                return None
-            self.keepalive_manager.start(session_name)
-            created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            meta = {
-                "session_name": session_name,
-                "worker_id": worker_id,
-                "tier": tier,
-                "accelerator_type": "tpu" if is_tpu_tier(tier) else "gpu",
-                "created_at_utc": created_at_utc,
-                "queues": list(queues),
-                "task_id": task_id or "",
-            }
-            with self._meta_lock:
-                self.last_metadata = dict(meta)
-                self._metadata_by_session[session_name] = dict(meta)
-            self.logger.info(
-                "allocated %s tier %s worker %s",
-                session_name,
-                tier,
-                worker_id,
-            )
-            return session_name
+                    continue
+                session_name = self.make_session_name(tier, existing)
+                # A failover retry on another account must get a fresh name.
+                existing.add(session_name)
+                worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
+                high_mem = (not is_tpu_tier(tier)) and (want_tier in high_mem_tiers)
+                try:
+                    slot.cli.create_session(session_name, tier, high_mem=high_mem)
+                except ColabTransientError as exc:
+                    self._handle_create_failure(
+                        slot, session_name, tier, before_endpoints[slot.name]
+                    )
+                    if not multi:
+                        raise
+                    self.logger.warning(
+                        "transient colab error for tier %s on account %s: %s; trying next account",
+                        tier,
+                        slot.name,
+                        redact(str(exc)),
+                    )
+                    last_transient = exc
+                    continue
+                except Exception as exc:
+                    self._handle_create_failure(
+                        slot, session_name, tier, before_endpoints[slot.name]
+                    )
+                    if _is_allocation_failure(exc):
+                        self._note_account_tier_failure(slot.name, tier)
+                        if multi:
+                            self.logger.info(
+                                "allocation failed for tier %s on account %s (%s); trying next",
+                                tier,
+                                slot.name,
+                                redact(str(exc)),
+                            )
+                        else:
+                            self.logger.info(
+                                "allocation failed for tier %s (%s); trying next tier",
+                                tier,
+                                redact(str(exc)),
+                            )
+                        continue
+                    non_transient_failure = True
+                    self.logger.error(
+                        "colab new failed for tier %s on account %s: %s",
+                        tier,
+                        slot.name,
+                        redact(str(exc)),
+                    )
+                    if multi:
+                        self._note_account_tier_failure(slot.name, tier)
+                        continue
+                    return None
+                self._clear_account_tier_failure(slot.name, tier)
+                # Registered before bootstrap so every later call, including a
+                # failed-bootstrap stop, reaches the owning account.
+                self.register_session_account(session_name, slot.name)
+                queues = self.resolve_queues_for_tier(resource, tier, queue_name)
+                try:
+                    self._bootstrap(
+                        session_name=session_name,
+                        worker_id=worker_id,
+                        tier=tier,
+                        queues=queues,
+                        task_id=task_id or "",
+                        cli=slot.cli,
+                    )
+                except Exception as exc:
+                    self.logger.error(
+                        "bootstrap failed for %s: %s",
+                        session_name,
+                        redact(str(exc)),
+                    )
+                    try:
+                        self.spin_down_worker(session_name)
+                    except Exception as cleanup_exc:
+                        self.logger.error(
+                            "failed to clean up %s after bootstrap error: %s",
+                            session_name,
+                            redact(str(cleanup_exc)),
+                        )
+                    if isinstance(exc, ColabTransientError):
+                        raise
+                    non_transient_failure = True
+                    if multi:
+                        continue
+                    return None
+                self.keepalive_manager.start(session_name)
+                created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                meta = {
+                    "session_name": session_name,
+                    "worker_id": worker_id,
+                    "tier": tier,
+                    "accelerator_type": "tpu" if is_tpu_tier(tier) else "gpu",
+                    "created_at_utc": created_at_utc,
+                    "queues": list(queues),
+                    "task_id": task_id or "",
+                    "account": slot.name,
+                }
+                with self._meta_lock:
+                    self.last_metadata = dict(meta)
+                    self._metadata_by_session[session_name] = dict(meta)
+                target = (session_name, tier, slot.name, worker_id) if multi else (
+                    session_name,
+                    tier,
+                    worker_id,
+                )
+                if multi:
+                    self.logger.info(
+                        "allocated %s tier %s account %s worker %s",
+                        *target,
+                    )
+                else:
+                    self.logger.info("allocated %s tier %s worker %s", *target)
+                return session_name
+        if last_transient is not None and not non_transient_failure:
+            raise last_transient
         self.logger.error("all accelerator tiers failed allocation: %s", ", ".join(tiers))
         return None
+
+    def _handle_create_failure(
+        self,
+        slot: _AccountSlot,
+        session_name: str,
+        tier: str,
+        before_endpoints: set[str],
+    ) -> None:
+        """Clean what the failed create left behind, or keep watching for it."""
+        cleaned = self._cleanup_post_create_orphan(
+            session_name=session_name,
+            tier=tier,
+            before_endpoints=before_endpoints,
+            cli=slot.cli,
+            account_name=slot.name,
+        )
+        self._watch_delayed_orphan(session_name, tier, before_endpoints, cleaned, account=slot.name)
 
     def spin_down_worker(self, instance_id: str) -> None:
         """Stop one managed session. Non-managed ids never reach ``colab stop``."""
@@ -522,11 +854,12 @@ class ColabDriver(CloudDriver):
         if _UNSAFE_ID.search(instance_id):
             raise ValueError(f"refusing unsafe session id {instance_id!r}")
         self.keepalive_manager.stop(instance_id)
+        cli = self.cli_for_session(instance_id)
         try:
-            self.cli.stop_session(instance_id)
+            cli.stop_session(instance_id)
         except Exception as exc:
             self.logger.error("colab stop failed for %s: %s", instance_id, redact(str(exc)))
-        self._verify_stopped(instance_id)
+        self._verify_stopped(instance_id, cli=cli)
 
     def resolve_tiers(self, resource: dict | None) -> list[str]:
         resource = resource or {}
@@ -542,6 +875,8 @@ class ColabDriver(CloudDriver):
         tier: str,
         before_endpoints: set[str],
         cleaned: list[str],
+        *,
+        account: str = "default",
     ) -> None:
         if cleaned or self.orphan_cleanup_delay_seconds <= 0:
             return
@@ -550,6 +885,7 @@ class ColabDriver(CloudDriver):
             tier=tier.strip().upper(),
             before_endpoints=frozenset(before_endpoints),
             expires_at=self._clock() + self.orphan_cleanup_delay_seconds,
+            account=account,
         )
         with self._meta_lock:
             self._pending_orphan_watches.append(watch)
@@ -581,6 +917,9 @@ class ColabDriver(CloudDriver):
                 and session.endpoint_id not in watch.before_endpoints
                 and session.endpoint_id not in cleaned_set
                 and session.hardware.strip().upper() == watch.tier
+                # Strict cross-account isolation: a watch only ever acts on
+                # sessions listed by the account whose failed create raised it.
+                and session.account == watch.account
                 and (session.name == watch.session_name or session.name.strip() == "?")
             ]
             if not matches:
@@ -588,17 +927,18 @@ class ColabDriver(CloudDriver):
                 continue
             failed = False
             watch_cleaned = False
+            cli = self.cli_for_account(watch.account)
             for session in matches:
                 try:
                     if session.name == watch.session_name:
-                        self.cli.stop_session(session.name)
+                        cli.stop_session(session.name)
                         self.logger.warning(
                             "ORPHAN_CLEANUP delayed stopped late-arriving named orphan %s (%s)",
                             session.name,
                             session.endpoint_id,
                         )
                     else:
-                        self.cli.unassign_endpoint(session.endpoint_id)
+                        cli.unassign_endpoint(session.endpoint_id)
                         self.logger.warning(
                             "ORPHAN_CLEANUP delayed unassigned late-arriving [?] orphan "
                             "endpoint %s tier=%s",
@@ -623,10 +963,18 @@ class ColabDriver(CloudDriver):
         return cleaned
 
     def _cleanup_post_create_orphan(
-        self, *, session_name: str, tier: str, before_endpoints: set[str]
+        self,
+        *,
+        session_name: str,
+        tier: str,
+        before_endpoints: set[str],
+        cli: ColabCLI | None = None,
+        account_name: str = "default",
     ) -> list[str]:
+        cli = cli or self.cli
+        suffix = f" account={account_name}" if self.is_multi_account else ""
         try:
-            after = self.cli.list_sessions()
+            after = cli.list_sessions()
         except Exception as exc:
             self.logger.warning("post-create orphan scan failed: %s", redact(str(exc)))
             return []
@@ -642,19 +990,21 @@ class ColabDriver(CloudDriver):
                 continue
             try:
                 if session.name == session_name:
-                    self.cli.stop_session(session_name)
+                    cli.stop_session(session_name)
                     self.logger.warning(
-                        "ORPHAN_CLEANUP stopped post-create named orphan %s (%s)",
+                        "ORPHAN_CLEANUP stopped post-create named orphan %s (%s)%s",
                         session_name,
                         endpoint_id,
+                        suffix,
                     )
                 else:
-                    self.cli.unassign_endpoint(endpoint_id)
+                    cli.unassign_endpoint(endpoint_id)
                     self.logger.warning(
                         "ORPHAN_CLEANUP unassigned post-create unnamed [?] orphan "
-                        "endpoint %s tier=%s",
+                        "endpoint %s tier=%s%s",
                         endpoint_id,
                         want_tier,
+                        suffix,
                     )
             except Exception as exc:
                 self.logger.warning(
@@ -775,7 +1125,9 @@ class ColabDriver(CloudDriver):
         tier: str,
         queues: list[str],
         task_id: str,
+        cli: ColabCLI | None = None,
     ) -> None:
+        cli = cli or self.cli_for_session(session_name)
         api_server = self.worker_api_server or self.api_server
         web_server = self.worker_web_server or self.web_server
         files_server = self.worker_files_server or self.files_server
@@ -851,7 +1203,7 @@ class ColabDriver(CloudDriver):
                 path = handle.name
             os_mode = 0o600
             Path(path).chmod(os_mode)
-            self.cli.exec_file(
+            cli.exec_file(
                 session_name,
                 path,
                 exec_timeout=self.bootstrap_exec_timeout,
@@ -861,11 +1213,12 @@ class ColabDriver(CloudDriver):
             if path is not None:
                 Path(path).unlink(missing_ok=True)
 
-    def _verify_stopped(self, instance_id: str) -> None:
+    def _verify_stopped(self, instance_id: str, *, cli: ColabCLI | None = None) -> None:
         """Set ``last_stop_verified`` only when a successful listing omits the id."""
+        cli = cli or self.cli_for_session(instance_id)
         self.last_stop_verified = False
         try:
-            sessions = self.cli.list_sessions()
+            sessions = cli.list_sessions()
         except ColabTransientError as exc:
             self.logger.error(
                 "cannot verify stop of %s: %s",
@@ -878,7 +1231,7 @@ class ColabDriver(CloudDriver):
             return
         self.logger.warning("session %s still listed after stop; retrying once", instance_id)
         try:
-            self.cli.stop_session(instance_id)
+            cli.stop_session(instance_id)
         except Exception as exc:
             self.logger.error(
                 "colab stop retry failed for %s: %s",
@@ -886,7 +1239,7 @@ class ColabDriver(CloudDriver):
                 redact(str(exc)),
             )
         try:
-            sessions = self.cli.list_sessions()
+            sessions = cli.list_sessions()
         except ColabTransientError as exc:
             self.logger.error(
                 "cannot verify stop of %s after retry: %s",
@@ -957,6 +1310,10 @@ class ColabDriver(CloudDriver):
             ),
             orphan_cleanup_delay_seconds=float(
                 getattr(config, "orphan_cleanup_delay_seconds", 60.0)
+            ),
+            accounts=config.resolved_accounts() if config.accounts else [],
+            account_selection_policy=str(
+                getattr(config, "account_selection_policy", "highest_balance")
             ),
             queue_tier_fallback=dict(getattr(config, "queue_tier_fallback", {}) or {}),
             enable_data_prefetch=bool(getattr(config, "enable_data_prefetch", False)),

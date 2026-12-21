@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace as dataclasses_replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -15,6 +16,7 @@ from clearml_colab_autoscaler.colab_cli import (
     ColabTransientError,
     CommandResult,
 )
+from clearml_colab_autoscaler.config import ColabAccountConfig
 from clearml_colab_autoscaler.driver import (
     ColabDriver,
     _daemon_launch,
@@ -603,8 +605,8 @@ def test_spin_up_tpu_respects_account_wide_cap() -> None:
     cli.list_sessions.return_value = [
         ColabSession("manual-v5e1", "ep-9", "V5E1", "standard", "TPU"),
     ]
-    cli.create_session.side_effect = (
-        lambda name, tier, high_mem=False: CommandResult(0, "ready", "")
+    cli.create_session.side_effect = lambda name, tier, high_mem=False: CommandResult(
+        0, "ready", ""
     )
     _capture_exec(cli)
     assert (
@@ -630,9 +632,7 @@ def test_resolve_queues_for_tier_never_leaks_cross_family_queues() -> None:
     # A same-family queue wins; the unknown-family request is not appended.
     assert driver.resolve_queues_for_tier(resource, "V5E1", "other-q") == ["tpu-q"]
     # When nothing matches the family, keep only the requested queue.
-    assert driver.resolve_queues_for_tier({"queues": ["gpu-q"]}, "V5E1", "other-q") == [
-        "other-q"
-    ]
+    assert driver.resolve_queues_for_tier({"queues": ["gpu-q"]}, "V5E1", "other-q") == ["other-q"]
 
 
 def test_resolve_queues_for_tier_never_infers_family_from_current_request() -> None:
@@ -755,9 +755,7 @@ def test_failed_create_registers_watch_and_reaps_late_orphan_safely() -> None:
     cli = driver.cli
     cli.list_sessions.return_value = []
     cli.create_session.side_effect = ColabAllocationError("timed out")
-    assert driver.spin_up_worker(
-        {"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", ""
-    ) is None
+    assert driver.spin_up_worker({"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", "") is None
     assert len(driver._pending_orphan_watches) == 1
     watch = driver._pending_orphan_watches[0]
     assert watch.expires_at == 1060.0
@@ -774,14 +772,10 @@ def test_failed_create_registers_watch_and_reaps_late_orphan_safely() -> None:
     # Raise the account cap so the pre-existing TPU does not skip create_session.
     driver2 = make_driver(clock=lambda: now[0], max_account_tpu=2)
     driver2.cli = cli
-    assert driver2.spin_up_worker(
-        {"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", ""
-    ) is None
+    assert driver2.spin_up_worker({"tier_fallback": ["V5E1"]}, "cml-colab", "tpu-q", "") is None
     late = ColabSession("?", "late-ep", "V5E1", "standard", "TPU")
     sessions = [*unrelated, late]
-    assert driver2.reap_delayed_orphans(
-        sessions, now[0], inflight_tiers={"V5E1"}
-    ) == []
+    assert driver2.reap_delayed_orphans(sessions, now[0], inflight_tiers={"V5E1"}) == []
     cli.unassign_endpoint.assert_not_called()
     assert driver2.reap_delayed_orphans(sessions, now[0] + 1) == ["late-ep"]
     cli.unassign_endpoint.assert_called_once_with("late-ep")
@@ -829,3 +823,254 @@ def test_delayed_reap_preserves_concurrently_appended_watch() -> None:
     assert driver.reap_delayed_orphans([orphan], 1001.0) == ["late-ep"]
     assert len(driver._pending_orphan_watches) == 1
     assert driver._pending_orphan_watches[0].session_name == "new-session"
+
+
+def _multi_driver(**overrides: object) -> tuple[ColabDriver, dict[str, MagicMock]]:
+    driver = make_driver(
+        accounts=[
+            ColabAccountConfig(
+                name="a",
+                credentials_file="/etc/colab/a.json",
+                **{key: value for key, value in overrides.pop("account_a", {}).items()},
+            ),
+            ColabAccountConfig(
+                name="b",
+                credentials_file="/etc/colab/b.json",
+                **{key: value for key, value in overrides.pop("account_b", {}).items()},
+            ),
+        ],
+        **overrides,
+    )
+    clis: dict[str, MagicMock] = {}
+    for name, slot in list(driver._accounts.items()):
+        cli = MagicMock()
+        cli.list_sessions.return_value = []
+        cli.create_session.return_value = CommandResult(0, "ready", "")
+        cli.exec_file.return_value = CommandResult(0, "ok", "")
+        cli.unassign_endpoint.return_value = CommandResult(0, "", "")
+        clis[name] = cli
+        driver._accounts[name] = dataclasses_replace(slot, cli=cli)
+    return driver, clis
+
+
+def _last_create_name(cli: MagicMock) -> str:
+    return str(cli.create_session.call_args.args[0])
+
+
+def test_account_selection_policies() -> None:
+    resource = {"tier_fallback": ["L4"]}
+    driver, clis = _multi_driver(account_b={"priority": 5})
+    driver.spin_up_worker(
+        {
+            **resource,
+            "account_selection_policy": "highest_balance",
+            "account_balances": {"a": 3.0, "b": 30.0},
+        },
+        "cml-colab",
+        "q",
+        "",
+    )
+    assert clis["a"].create_session.called is False
+    assert clis["b"].create_session.called
+
+    driver, clis = _multi_driver(account_b={"priority": 5})
+    driver.spin_up_worker(
+        {**resource, "account_selection_policy": "priority"}, "cml-colab", "q", ""
+    )
+    assert clis["a"].create_session.called and not clis["b"].create_session.called
+
+    driver, clis = _multi_driver()
+    driver.spin_up_worker(
+        {**resource, "account_selection_policy": "round_robin"}, "cml-colab", "q", ""
+    )
+    first = _last_create_name(clis["a"])
+    driver.spin_up_worker(
+        {**resource, "account_selection_policy": "round_robin"}, "cml-colab", "q", ""
+    )
+    assert [clis["a"].create_session.call_count, clis["b"].create_session.call_count] == [1, 1]
+    assert first != _last_create_name(clis["b"])
+    # Unknown balances sort after known ones, including zero.
+    driver, clis = _multi_driver()
+    driver.spin_up_worker({**resource, "account_balances": {"b": 0.0}}, "cml-colab", "q", "")
+    assert clis["b"].create_session.called and not clis["a"].create_session.called
+
+
+def test_failover_to_next_account_in_same_call() -> None:
+    resource = {"tier_fallback": ["L4"]}
+    # HTTP 412 on a -> b in one spin_up_worker call.
+    driver, clis = _multi_driver()
+    clis["a"].create_session.side_effect = ColabAllocationError("HTTP 412")
+    name = driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert name == _last_create_name(clis["b"])
+    assert driver.session_metadata(name)["account"] == "b"
+    assert clis["b"].exec_file.call_args.args[0] == name
+    clis["a"].exec_file.assert_not_called()
+
+    # a is at its L4 cap -> b.
+    driver, clis = _multi_driver(account_a={"max_l4": 1})
+    clis["a"].list_sessions.return_value = [
+        ColabSession("cml-colab-l4-old", "ep-a", "L4", "standard", "GPU", "a")
+    ]
+    assert driver.spin_up_worker(resource, "cml-colab", "q", "") == _last_create_name(clis["b"])
+
+    # A transient error on a moves to b instead of aborting the allocation.
+    driver, clis = _multi_driver()
+    clis["a"].create_session.side_effect = ColabTransientError("SSLEOFError")
+    result = driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert result == _last_create_name(clis["b"])
+
+    # When every account is transient the allocation still aborts as transient.
+    driver, clis = _multi_driver()
+    clis["a"].create_session.side_effect = ColabTransientError("SSLEOFError")
+    clis["b"].create_session.side_effect = ColabTransientError("ReadTimeout")
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker(resource, "cml-colab", "q", "")
+
+    # a is below the CU floor -> b.
+    driver, clis = _multi_driver()
+    result = driver.spin_up_worker(
+        {**resource, "account_balances": {"a": 5.0, "b": 100.0}, "min_cu_balance": 10.0},
+        "cml-colab",
+        "q",
+        "",
+    )
+    assert result == _last_create_name(clis["b"])
+    assert not clis["a"].create_session.called
+
+
+def test_account_tier_cooldown_demotes_but_keeps_fallback() -> None:
+    now = [1000.0]
+    resource = {"tier_fallback": ["L4"], "account_balances": {"a": 100.0, "b": 1.0}}
+    ok = CommandResult(0, "ok", "")
+    refused = ColabAllocationError("HTTP 412")
+
+    def counts(clis: dict[str, MagicMock]) -> list[int]:
+        return [clis["a"].create_session.call_count, clis["b"].create_session.call_count]
+
+    # Balance alone would always pick a; a 412 demotes it behind b.
+    driver, clis = _multi_driver(clock=lambda: now[0])
+    clis["a"].create_session.side_effect = [refused, ok]
+    driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert counts(clis) == [1, 1]
+    driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert counts(clis) == [1, 2]
+
+    # The cooldown is scoped to (account, tier): a TPU request still prefers a.
+    driver.spin_up_worker(
+        {"tier_fallback": ["V5E1"], "account_balances": resource["account_balances"]},
+        "cml-colab",
+        "q",
+        "",
+    )
+    assert clis["a"].create_session.call_args.args[1] == "V5E1"
+
+    # When nobody else can serve, the cooling account is still tried.
+    driver, clis = _multi_driver(clock=lambda: now[0])
+    clis["a"].create_session.side_effect = [refused, ok]
+    clis["b"].create_session.side_effect = ColabAllocationError("HTTP 503")
+    assert driver.spin_up_worker(resource, "cml-colab", "q", "") is None
+    now[0] += 1
+    assert driver.spin_up_worker(resource, "cml-colab", "q", "") == _last_create_name(clis["a"])
+
+    # A success clears the cooldown, and an expired one no longer demotes.
+    driver, clis = _multi_driver(clock=lambda: now[0])
+    assert driver.spin_up_worker(resource, "cml-colab", "q", "") == _last_create_name(clis["a"])
+    assert driver._account_tier_cooldown == {}
+    driver._note_account_tier_failure("a", "L4")
+    now[0] += 121.0
+    assert driver.spin_up_worker(resource, "cml-colab", "q", "") == _last_create_name(clis["a"])
+
+
+def test_list_all_sessions_never_treats_failed_account_as_empty() -> None:
+    driver, clis = _multi_driver()
+    clis["a"].list_sessions.return_value = [
+        ColabSession("cml-colab-l4-a", "ep-a", "L4", "standard", "GPU", "a")
+    ]
+    clis["b"].list_sessions.return_value = [
+        ColabSession("cml-colab-l4-b", "ep-b", "L4", "standard", "GPU", "b")
+    ]
+    combined = driver.list_all_sessions()
+    assert [session.name for session in combined] == ["cml-colab-l4-a", "cml-colab-l4-b"]
+    assert [session.account for session in combined] == ["a", "b"]
+
+    clis["b"].list_sessions.side_effect = ColabTransientError("SSLEOFError")
+    with pytest.raises(ColabTransientError, match="account b"):
+        driver.list_all_sessions()
+    # Allocation refuses outright only when no account can be listed; a healthy
+    # account is still used and the failed one is excluded.
+    assert driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "q", "") == (
+        _last_create_name(clis["a"])
+    )
+    clis["b"].create_session.assert_not_called()
+    clis["a"].list_sessions.side_effect = ColabTransientError("SSLEOFError")
+    with pytest.raises(ColabTransientError):
+        driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "q", "")
+
+
+def test_failed_bootstrap_stops_session_on_owning_account() -> None:
+    driver, clis = _multi_driver()
+    clis["a"].create_session.side_effect = ColabAllocationError("HTTP 412")
+    clis["b"].exec_file.side_effect = ColabCommandError("agent failed")
+    assert driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "q", "") is None
+    name = _last_create_name(clis["b"])
+    clis["b"].stop_session.assert_called_once_with(name)
+    clis["a"].stop_session.assert_not_called()
+
+
+def test_spin_down_routes_to_owning_account() -> None:
+    driver, clis = _multi_driver()
+    driver.register_session_account("cml-colab-l4-b1", "b")
+    driver.spin_down_worker("cml-colab-l4-b1")
+    clis["b"].stop_session.assert_called_once_with("cml-colab-l4-b1")
+    clis["b"].list_sessions.assert_called()
+    clis["a"].stop_session.assert_not_called()
+    assert driver.account_for_session("cml-colab-l4-b1") == "b"
+    with pytest.raises(ValueError):
+        driver.spin_down_worker("manual-l4")
+
+
+def test_delayed_orphan_reap_is_isolated_per_account() -> None:
+    now = [1000.0]
+    driver, clis = _multi_driver(clock=lambda: now[0])
+    # Only a fails its create, with nothing visible yet: one watch owned by a.
+    clis["a"].create_session.side_effect = ColabAllocationError("timed out")
+    driver.spin_up_worker({"tier_fallback": ["V5E1"]}, "cml-colab", "q", "")
+    assert [watch.account for watch in driver._pending_orphan_watches] == ["a"]
+    foreign = ColabSession("?", "ep-b", "V5E1", "standard", "TPU", "b")
+    own = ColabSession("?", "ep-a", "V5E1", "standard", "TPU", "a")
+    # The same-tier [?] endpoint listed by b is not a's orphan: never touched.
+    assert driver.reap_delayed_orphans([foreign], now[0] + 1) == []
+    clis["a"].unassign_endpoint.assert_not_called()
+    clis["b"].unassign_endpoint.assert_not_called()
+    # An untagged listing from the legacy single-account path is not a's either.
+    untagged = ColabSession("?", "ep-x", "V5E1", "standard", "TPU")
+    assert driver.reap_delayed_orphans([untagged], now[0] + 1) == []
+    clis["a"].unassign_endpoint.assert_not_called()
+
+    assert driver.reap_delayed_orphans([own, foreign], now[0] + 2) == ["ep-a"]
+    clis["a"].unassign_endpoint.assert_called_once_with("ep-a")
+    clis["b"].unassign_endpoint.assert_not_called()
+    assert driver._pending_orphan_watches == []
+
+
+def test_multi_account_round_robin_advances_once_across_multi_tier_call() -> None:
+    driver, clis = _multi_driver(
+        account_selection_policy="round_robin",
+        account_tier_cooldown_seconds=0.0,
+    )
+    order: list[str] = []
+
+    def fail(name: str):
+        def _side_effect(session_name: str, tier: str, *, high_mem: bool = False):
+            order.append(f"{name}:{tier}")
+            raise ColabAllocationError("503")
+
+        return _side_effect
+
+    clis["a"].create_session.side_effect = fail("a")
+    clis["b"].create_session.side_effect = fail("b")
+    assert driver.spin_up_worker({"tier_fallback": ["G4", "A100"]}, "cml-colab", "q", "") is None
+    assert order == ["a:G4", "b:G4", "a:A100", "b:A100"]
+    order.clear()
+    assert driver.spin_up_worker({"tier_fallback": ["G4", "A100"]}, "cml-colab", "q", "") is None
+    assert order == ["b:G4", "a:G4", "b:A100", "a:A100"]
