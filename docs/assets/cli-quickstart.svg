@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 678" width="960" height="678" role="img" aria-label="clearml-colab-autoscaler doctor and status output">
+<title>clearml-colab-autoscaler doctor and status output</title>
+<rect x="0.5" y="0.5" width="959" height="677" rx="14" fill="#0d1117" stroke="#30363d"/>
+<rect x="28" y="24" width="904" height="630" rx="10" fill="#161b22" stroke="#30363d"/>
+<path d="M28 66h904" stroke="#30363d"/>
+<circle cx="52" cy="45" r="6" fill="#ff5f57"/>
+<circle cx="70" cy="45" r="6" fill="#febc2e"/>
+<circle cx="88" cy="45" r="6" fill="#28c840"/>
+<text x="480.0" y="50" fill="#8b949e" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">autoscaler — bash</text>
+<text x="52" y="100" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">$</text>
+<text x="70" y="100" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">clearml-colab-autoscaler doctor --config /config/config.yaml</text>
+<text x="52" y="123" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">config</text>
+<text x="220" y="123" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="123" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">loaded /config/config.yaml</text>
+<text x="52" y="146" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">state_dir</text>
+<text x="220" y="146" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="146" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">/var/lib/clearml-colab-autoscaler is writable</text>
+<text x="52" y="169" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">colab_bin</text>
+<text x="220" y="169" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="169" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">colab 0.8.0</text>
+<text x="52" y="192" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">clearml_api</text>
+<text x="220" y="192" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="192" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">connected to http://apiserver:8008</text>
+<text x="52" y="215" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">clearml_queues</text>
+<text x="220" y="215" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="215" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">all 9 watched queue(s) exist</text>
+<text x="52" y="238" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">worker_api_server</text>
+<text x="220" y="238" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="238" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">https://clearml-api.example.com: HTTP 200 (reachable)</text>
+<text x="52" y="261" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">account_primary</text>
+<text x="220" y="261" fill="#d29922" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">WARN</text>
+<text x="274" y="261" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">0.00 CU left, min_cu_balance not met</text>
+<text x="52" y="284" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">account_secondary</text>
+<text x="220" y="284" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">PASS</text>
+<text x="274" y="284" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">1000.00 CU, 1 active session</text>
+<text x="52" y="321" fill="#3fb950" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">$</text>
+<text x="70" y="321" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">clearml-colab-autoscaler status --config /config/config.yaml</text>
+<text x="52" y="344" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">Accounts</text>
+<text x="70" y="367" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">primary    0.00 CU    0 sessions  SKIPPED_LOW_BALANCE</text>
+<text x="70" y="390" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">secondary  1000.00 CU 3 sessions  healthy</text>
+<text x="52" y="413" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">Sessions</text>
+<text x="70" y="436" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">cml-colab-7f3a  secondary  L4    BUSY  gpu-mid-p0</text>
+<text x="70" y="459" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">cml-colab-91c2  secondary  T4    IDLE  keep-warm</text>
+<text x="70" y="482" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">cml-colab-5be0  secondary  V5E1  BUSY  tpu-p1</text>
+<text x="52" y="505" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">Workers</text>
+<text x="70" y="528" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">workstation:gpu0   external  L4    BUSY  gpu-mid-p1</text>
+<text x="70" y="551" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">cml-colab-7f3a:gpu managed   L4    BUSY  gpu-mid-p0</text>
+<text x="70" y="574" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">cml-colab-5be0:tpu managed   V5E1  BUSY  tpu-p1</text>
+<text x="52" y="597" fill="#e6edf3" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="bold" opacity="1.0">Backlog</text>
+<text x="70" y="620" fill="#8b949e" font-size="14" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">gpu-high-p0 0 · gpu-high-p1 0 · gpu-mid-p0 2 · gpu-mid-p1 0 · tpu-p1 0</text>
+</svg>

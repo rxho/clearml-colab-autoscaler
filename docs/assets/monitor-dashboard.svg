@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 578" width="960" height="578" role="img" aria-label="Colab pool monitor and Prometheus metrics">
+<title>Colab pool monitor and Prometheus metrics</title>
+<rect x="0.5" y="0.5" width="959" height="577" rx="14" fill="#0d1117" stroke="#30363d"/>
+<text x="36" y="46" fill="#e6edf3" font-size="18" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="bold" opacity="1.0">DevOps / Colab Pool Monitor</text>
+<text x="924" y="44" fill="#8b949e" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="end" font-weight="normal" opacity="1.0">scalars  ·  alerts  ·  Prometheus /metrics</text>
+<path d="M36 62h888" stroke="#30363d"/>
+<rect x="36" y="80" width="560" height="260" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="52" y="106" fill="#8b949e" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="bold" opacity="1.0">Colab / Balance (CU)   —   last 12 h</text>
+<path d="M94 126.0h470" stroke="#21262d"/>
+<text x="84" y="130.0" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">1600</text>
+<path d="M94 168.5h470" stroke="#21262d"/>
+<text x="84" y="172.5" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">1200</text>
+<path d="M94 211.0h470" stroke="#21262d"/>
+<text x="84" y="215.0" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">800</text>
+<path d="M94 253.5h470" stroke="#21262d"/>
+<text x="84" y="257.5" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">400</text>
+<path d="M94 296.0h470" stroke="#21262d"/>
+<text x="84" y="300.0" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">0</text>
+<text x="52" y="332" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">-12 h</text>
+<text x="564" y="332" fill="#6e7681" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="end" font-weight="normal" opacity="1.0">now</text>
+<polyline points="94.0,130.2 136.7,135.6 179.5,141.9 222.2,148.3 264.9,156.8 307.6,168.5 350.4,177.0 393.1,187.6 435.8,198.2 478.5,208.9 521.3,216.3 564.0,221.6" fill="none" stroke="#e6edf3" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="94.0,189.8 136.7,190.8 179.5,192.9 222.2,194.0 264.9,197.2 307.6,200.4 350.4,202.5 393.1,206.8 435.8,211.0 478.5,215.2 521.3,218.4 564.0,221.6" fill="none" stroke="#58a6ff" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="94.0,236.5 136.7,240.8 179.5,245.0 222.2,250.3 264.9,255.6 307.6,264.1 350.4,270.5 393.1,276.9 435.8,283.2 478.5,289.6 521.3,293.9 564.0,296.0" fill="none" stroke="#d29922" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="564.0" cy="296.0" r="4" fill="#d29922"/>
+<text x="558.0" y="270.0" fill="#d29922" font-size="12" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="end" font-weight="normal" opacity="1.0">primary hits 0.00 CU</text>
+<rect x="52" y="110" width="18" height="3" fill="#e6edf3"/>
+<text x="76" y="116" fill="#8b949e" font-size="12" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">total</text>
+<rect x="138.0" y="110" width="18" height="3" fill="#58a6ff"/>
+<text x="162.0" y="116" fill="#8b949e" font-size="12" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">acct:secondary</text>
+<rect x="288.8" y="110" width="18" height="3" fill="#d29922"/>
+<text x="312.8" y="116" fill="#8b949e" font-size="12" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">acct:primary</text>
+<rect x="616" y="80" width="308" height="260" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="632" y="106" fill="#8b949e" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="bold" opacity="1.0">Worker / GPU  (util %, % TDP)</text>
+<text x="632" y="146" fill="#e6edf3" font-size="13" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">L4 managed</text>
+<text x="632" y="164" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">82% util</text>
+<rect x="728" y="134" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="134" width="123.0" height="9" rx="4" fill="#58a6ff"/>
+<rect x="728" y="147" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="147" width="111.0" height="9" rx="4" fill="#58a6ff" opacity="0.55"/>
+<text x="886" y="143" fill="#e6edf3" font-size="12" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">82%</text>
+<text x="886" y="156" fill="#8b949e" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">74%</text>
+<text x="632" y="198" fill="#e6edf3" font-size="13" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">T4 managed</text>
+<text x="632" y="216" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">46% util</text>
+<rect x="728" y="186" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="186" width="69.0" height="9" rx="4" fill="#bc8cff"/>
+<rect x="728" y="199" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="199" width="76.5" height="9" rx="4" fill="#bc8cff" opacity="0.55"/>
+<text x="886" y="195" fill="#e6edf3" font-size="12" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">46%</text>
+<text x="886" y="208" fill="#8b949e" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">51%</text>
+<text x="632" y="250" fill="#e6edf3" font-size="13" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">L4 resident</text>
+<text x="632" y="268" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="normal" opacity="1.0">63% util</text>
+<rect x="728" y="238" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="238" width="94.5" height="9" rx="4" fill="#39c5cf"/>
+<rect x="728" y="251" width="150" height="9" rx="4" fill="#21262d"/>
+<rect x="728" y="251" width="87.0" height="9" rx="4" fill="#39c5cf" opacity="0.55"/>
+<text x="886" y="247" fill="#e6edf3" font-size="12" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">63%</text>
+<text x="886" y="260" fill="#8b949e" font-size="11" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">58%</text>
+<text x="632" y="328" fill="#6e7681" font-size="10" font-family="ui-monospace, Menlo, Consolas, monospace" text-anchor="start" font-weight="normal" opacity="1.0">clearml_colab_worker_gpu_utilization_pct · _power_tdp_pct</text>
+<rect x="36" y="356" width="888" height="186" rx="8" fill="#161b22" stroke="#30363d"/>
+<text x="52" y="382" fill="#8b949e" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="start" font-weight="bold" opacity="1.0">Lossless live upgrade   T4 to L4   (no tasks.reset)</text>
+<path d="M72 448h816" stroke="#21262d" stroke-width="10" stroke-linecap="round"/>
+<circle cx="96" cy="448" r="11" fill="#bc8cff"/>
+<text x="96" y="418" fill="#e6edf3" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="bold" opacity="1.0">migratable</text>
+<text x="96" y="434" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">tagged T4 task</text>
+<circle cx="290" cy="448" r="11" fill="#58a6ff"/>
+<text x="290" y="484" fill="#e6edf3" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="bold" opacity="1.0">acquire L4</text>
+<text x="290" y="500" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">new session boots</text>
+<circle cx="484" cy="448" r="11" fill="#39c5cf"/>
+<text x="484" y="418" fill="#e6edf3" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="bold" opacity="1.0">clone + org_pip</text>
+<text x="484" y="434" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">checkpoint restored</text>
+<circle cx="678" cy="448" r="11" fill="#3fb950"/>
+<text x="678" y="484" fill="#e6edf3" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="bold" opacity="1.0">cutover verified</text>
+<text x="678" y="500" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">iteration advances</text>
+<circle cx="872" cy="448" r="11" fill="#8b949e"/>
+<text x="872" y="418" fill="#e6edf3" font-size="13" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="bold" opacity="1.0">T4 released</text>
+<text x="872" y="434" fill="#8b949e" font-size="11" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle" font-weight="normal" opacity="1.0">parent task kept</text>
+<path d="M582 441l10 7-10 7" fill="none" stroke="#3fb950" stroke-width="2.5"/>
+</svg>
