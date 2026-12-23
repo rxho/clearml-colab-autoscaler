@@ -20,6 +20,18 @@ _NAMED_SECRET_RE = re.compile(
     r"(?:(['\"])(?P<quoted>.*?)\3|(?P<bare>[^\s,}&]+))"
 )
 
+# Webhook URLs carry a bearer token in the path (Slack, Discord, Feishu, and
+# most other chat bots). Keep the host so a log line stays useful, drop the rest.
+_WEBHOOK_URL_RE = re.compile(
+    r"(?i)(?P<origin>https?://[^\s/\"'<>]+)"
+    r"(?:"
+    r"/services/[^\s\"'<>]+"  # Slack
+    r"|/api/webhooks/[^\s\"'<>]+"  # Discord
+    r"|/open-apis/bot/[^\s\"'<>]+"  # Feishu
+    r"|/[^\s\"'<>]*(?:hooks?|webhooks?)/[^\s\"'<>]+"  # generic "<...>/hook/<token>"
+    r")"
+)
+
 _MIN_REGISTERED_LENGTH = 4
 _registry: set[str] = set()
 _lock = threading.Lock()
@@ -67,7 +79,21 @@ def redact(text: str | None) -> str:
             redacted = redacted.replace(secret, "REDACTED")
     redacted = _PROXY_TOKEN_RE.sub("proxy-token=REDACTED", redacted)
     redacted = _COLAB_RUNTIME_TOKEN_RE.sub(_replace_runtime_token, redacted)
+    redacted = _WEBHOOK_URL_RE.sub(r"\g<origin>/REDACTED", redacted)
     return redacted
+
+
+def redact_webhook_url(url: str | None) -> str:
+    """Mask a webhook URL down to its host, whatever its layout."""
+    if not url:
+        return ""
+    stripped = url.strip()
+    match = _WEBHOOK_URL_RE.match(stripped)
+    if match is not None:
+        return f"{match.group('origin')}/REDACTED"
+    scheme, _, rest = stripped.partition("://")
+    host = rest.split("/", 1)[0]
+    return f"{scheme}://{host}/REDACTED" if host else "REDACTED"
 
 
 def _replace_runtime_token(match: re.Match[str]) -> str:
