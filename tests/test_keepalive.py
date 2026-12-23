@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -150,35 +151,67 @@ def test_cli_resolver_routes_each_session_to_its_account() -> None:
     fallback = MagicMock()
     first = MagicMock()
     second = MagicMock()
-    first.exec_file.return_value = CommandResult(0, "ok", "")
-    first.list_sessions.return_value = [MANAGED]
     other = "cml-colab-t4-def456"
     clis = {MANAGED.name: first, other: second}
     listed = [MANAGED, ColabSession(other, "ep2", "T4", "standard", "GPU")]
+
+    # A gate keeps each heartbeat blocked until the manager has been told to
+    # stop, so the loop can never tick twice before stop_all() runs.
+    entered = {name: threading.Event() for name in clis}
+    release = threading.Event()
+
+    def exec_file(session: str, path: str, **kwargs: object) -> CommandResult:
+        entered[session].set()
+        assert release.wait(5), "test never released the heartbeat"
+        return CommandResult(0, "ok", "")
+
+    first.exec_file.side_effect = exec_file
+    second.exec_file.side_effect = exec_file
     manager = _manager(
         fallback,
         cli_resolver=lambda name: clis[name],
         sessions_provider=lambda: list(listed),
+        failure_backoff=0.0,
+        join_timeout=0.05,
     )
-    # reconcile() lists through the provider; heartbeats go to each owner.
+    # reconcile() lists through the provider, never through the fallback CLI.
     assert sorted(manager.reconcile()) == [MANAGED.name, other]
+    for name in clis:
+        assert entered[name].wait(5)
+        assert manager._cli_for(name) is clis[name]
+    threads = [manager._threads[name] for name in clis]
+
     manager.stop_all()
+    release.set()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+
+    # Exactly one heartbeat each, delivered to the session's own account CLI.
     assert first.exec_file.call_count == 1
+    assert second.exec_file.call_count == 1
     assert first.exec_file.call_args.args[0] == MANAGED.name
     assert second.exec_file.call_args.args[0] == other
-    fallback.list_sessions.assert_not_called()
-    assert manager._cli_for(MANAGED.name) is first
-    assert manager._cli_for(other) is second
-    second.cancel.assert_called_once_with(f"exec:{other}")
     first.cancel.assert_called_once_with(f"exec:{MANAGED.name}")
-    for name in clis:
-        _join(manager, name)
-
-    # A full loop iteration also lists sessions through the owning CLI.
-    single = _manager(fallback, cli_resolver=lambda name: clis[name], failure_backoff=0.0)
-    listed_before = first.list_sessions.call_count
-    single.start(MANAGED.name, max_iterations=1)
-    _join(single, MANAGED.name)
-    assert first.list_sessions.call_count == listed_before + 1
+    second.cancel.assert_called_once_with(f"exec:{other}")
     fallback.exec_file.assert_not_called()
+    fallback.list_sessions.assert_not_called()
+
+    # A loop iteration that is allowed to finish also lists sessions through
+    # the owning CLI before it exits.
+    gate = threading.Event()
+    second.exec_file.side_effect = None
+    second.exec_file.return_value = CommandResult(0, "ok", "")
+    second.list_sessions.return_value = listed
+
+    def once(session: str, path: str, **kwargs: object) -> CommandResult:
+        gate.set()
+        return CommandResult(0, "ok", "")
+
+    first.exec_file.side_effect = once
+    single = _manager(fallback, cli_resolver=lambda name: clis[name], failure_backoff=0.0)
+    single.start(MANAGED.name, max_iterations=1)
+    assert gate.wait(5)
+    _join(single, MANAGED.name)
+    assert first.list_sessions.call_count == 1
     fallback.list_sessions.assert_not_called()
