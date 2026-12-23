@@ -1102,11 +1102,18 @@ def test_dockerfile_and_ci_workflow_are_publishable() -> None:
     assert "ruff check src tests" in workflow
     assert "ruff format --check src tests" in workflow
     assert "mypy src" in workflow
-    assert "CUDA_VISIBLE_DEVICES='' uv run --python ${{ matrix.python-version }} pytest -v" in workflow
-    assert "--cov=clearml_colab_autoscaler --cov-report=term-missing --cov-fail-under=85" in workflow
+    python = "${{ matrix.python-version }}"
+    assert f"CUDA_VISIBLE_DEVICES='' uv run --python {python} pytest -v" in workflow
+    assert (
+        "--cov=clearml_colab_autoscaler --cov-report=term-missing --cov-fail-under=85" in workflow
+    )
     # A pull request builds one platform and never pushes or logs in.
     assert "push: ${{ github.event_name != 'pull_request' }}" in workflow
-    assert "platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}" in workflow
+    platforms = (
+        "platforms: ${{ github.event_name == 'pull_request' && "
+        "'linux/amd64' || 'linux/amd64,linux/arm64' }}"
+    )
+    assert platforms in workflow
     assert "if: github.event_name != 'pull_request'" in workflow
     assert "packages: write" in workflow
     # The Dockerfile's healthcheck uses the same endpoint the server exposes.
