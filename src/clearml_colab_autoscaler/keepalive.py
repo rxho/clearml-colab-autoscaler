@@ -67,6 +67,29 @@ while time.time() < deadline:
 """
 
 
+_TRANSIENT_DISCONNECT_MARKERS = (
+    "connection was lost",
+    "connection lost",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "timed out",
+    "timeout",
+    "websocket",
+    "remotedisconnected",
+    "eof occurred",
+    "broken pipe",
+    "ssl",
+    "temporarily unavailable",
+)
+
+
+def is_transient_disconnect(exc: BaseException) -> bool:
+    """True for the network hiccups a Colab WebSocket recovers from by itself."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _TRANSIENT_DISCONNECT_MARKERS)
+
+
 class KeepaliveManager:
     """One daemon thread per managed Colab session."""
 
@@ -108,6 +131,7 @@ class KeepaliveManager:
         self._threads: dict[str, threading.Thread] = {}
         self._stops: dict[str, threading.Event] = {}
         self._misses: dict[str, int] = {}
+        self._transient_failures: dict[str, int] = {}
         self._gone: set[str] = set()
 
     def _cli_for(self, session_name: str) -> ColabCLI:
@@ -160,6 +184,11 @@ class KeepaliveManager:
         with self._lock:
             return self._misses.get(session_name, 0)
 
+    def transient_failure_count(self, session_name: str) -> int:
+        """Consecutive heartbeat failures that looked like a network hiccup."""
+        with self._lock:
+            return self._transient_failures.get(session_name, 0)
+
     def reconcile(self) -> list[str]:
         """Attach keepalive to every existing managed session.
 
@@ -181,6 +210,7 @@ class KeepaliveManager:
         max_iterations: int | None,
     ) -> None:
         misses = 0
+        transient = 0
         iterations = 0
         try:
             while not stop.is_set():
@@ -191,11 +221,40 @@ class KeepaliveManager:
                 try:
                     self._heartbeat(session_name)
                 except Exception as exc:
-                    logger.warning(
-                        "keepalive heartbeat failed for %s: %s",
-                        session_name,
-                        redact(str(exc)),
-                    )
+                    if not is_transient_disconnect(exc):
+                        transient = 0
+                        logger.warning(
+                            "keepalive heartbeat failed for %s: %s",
+                            session_name,
+                            redact(str(exc)),
+                        )
+                    else:
+                        # A Colab WebSocket drops now and then and reconnects on
+                        # its own: warn once, then stay quiet until it is back.
+                        transient += 1
+                        self._set_transient_failures(session_name, transient)
+                        if transient == 1:
+                            logger.warning(
+                                "keepalive heartbeat lost for %s: %s",
+                                session_name,
+                                redact(str(exc)),
+                            )
+                        else:
+                            logger.debug(
+                                "keepalive heartbeat still lost for %s (%d consecutive): %s",
+                                session_name,
+                                transient,
+                                redact(str(exc)),
+                            )
+                else:
+                    if transient:
+                        logger.info(
+                            "keepalive heartbeat recovered for %s after %d transient failure(s)",
+                            session_name,
+                            transient,
+                        )
+                    transient = 0
+                    self._set_transient_failures(session_name, 0)
                 if stop.is_set():
                     break
                 try:
@@ -214,15 +273,21 @@ class KeepaliveManager:
                     misses = 0
                 else:
                     misses += 1
+                    if misses >= self.max_consecutive_misses:
+                        logger.warning(
+                            "session %s missing from colab sessions (%s consecutive); "
+                            "stopping its keepalive",
+                            session_name,
+                            misses,
+                        )
+                        with self._lock:
+                            self._gone.add(session_name)
+                        break
                     logger.info(
                         "session %s missing from colab sessions (%s consecutive)",
                         session_name,
                         misses,
                     )
-                    if misses >= self.max_consecutive_misses:
-                        with self._lock:
-                            self._gone.add(session_name)
-                        break
                 # A real heartbeat blocks for rotate_sec. An instant return means
                 # the exec did not run; back off so a broken CLI cannot hot-loop.
                 if time.monotonic() - started < self.tick_sec and stop.wait(self.failure_backoff):
@@ -234,6 +299,10 @@ class KeepaliveManager:
                 if current is threading.current_thread():
                     self._threads.pop(session_name, None)
                     self._stops.pop(session_name, None)
+
+    def _set_transient_failures(self, session_name: str, count: int) -> None:
+        with self._lock:
+            self._transient_failures[session_name] = count
 
     def _heartbeat(self, session_name: str) -> None:
         script = render_heartbeat_script(self.rotate_sec, self.tick_sec)

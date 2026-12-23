@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import logging
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from clearml_colab_autoscaler.colab_cli import ColabSession, ColabTransientError, CommandResult
+from clearml_colab_autoscaler.colab_cli import (
+    ColabCommandError,
+    ColabSession,
+    ColabTransientError,
+    CommandResult,
+)
 from clearml_colab_autoscaler.config import ConfigError, load_config
 from clearml_colab_autoscaler.keepalive import (
     KeepaliveManager,
+    is_transient_disconnect,
     render_heartbeat_script,
     validate_keepalive_timeouts,
 )
@@ -215,3 +222,106 @@ def test_cli_resolver_routes_each_session_to_its_account() -> None:
     _join(single, MANAGED.name)
     assert first.list_sessions.call_count == 1
     fallback.list_sessions.assert_not_called()
+
+
+# -- log noise around transient disconnects ------------------------------
+
+LOST = "Connection was lost (WebSocketTimeoutException: timed out)"
+
+
+def _levels(caplog: pytest.CaptureFixture[str], needle: str) -> list[int]:
+    return [
+        record.levelno
+        for record in caplog.records
+        if needle in record.getMessage() and "keepalive" in record.name
+    ]
+
+
+@pytest.mark.parametrize(
+    "message,expected",
+    [
+        ("Connection was lost (WebSocketTimeoutException: timed out)", True),
+        ("colab exec exceeded os timeout 175s", True),
+        ("ReadTimeout: Read timed out. (read timeout=120)", True),
+        ("RemoteDisconnected: Remote end closed connection without response", True),
+        ("ConnectionResetError: [Errno 104] Connection reset by peer", True),
+        ("SSLEOFError: EOF occurred in violation of protocol", True),
+        ("SyntaxError: invalid syntax", False),
+        ("NameError: name 'x' is not defined", False),
+    ],
+)
+def test_transient_disconnect_classification(message: str, expected: bool) -> None:
+    assert is_transient_disconnect(RuntimeError(message)) is expected
+
+
+def test_repeated_transient_disconnects_warn_once_then_debug(
+    caplog: pytest.CaptureFixture[str],
+) -> None:
+    cli = MagicMock()
+    cli.exec_file.side_effect = ColabCommandError(LOST)
+    cli.list_sessions.return_value = [MANAGED]
+    manager = _manager(cli, failure_backoff=0.0)
+    # configure_logging() pins the package logger at INFO in other tests.
+    with caplog.at_level(logging.DEBUG, logger="clearml_colab_autoscaler"):
+        manager.start(MANAGED.name, max_iterations=4)
+        _join(manager, MANAGED.name)
+    assert _levels(caplog, "heartbeat lost") == [logging.WARNING]
+    assert _levels(caplog, "still lost") == [logging.DEBUG] * 3
+    assert manager.transient_failure_count(MANAGED.name) == 4
+    assert "heartbeat failed" not in caplog.text
+    assert manager.miss_count(MANAGED.name) == 0  # backoff and miss tracking unchanged
+
+
+def test_heartbeat_recovery_is_logged_with_the_failure_count(
+    caplog: pytest.CaptureFixture[str],
+) -> None:
+    cli = MagicMock()
+    cli.exec_file.side_effect = [
+        ColabCommandError(LOST),
+        ColabCommandError(LOST),
+        CommandResult(0, "ok", ""),
+        CommandResult(0, "ok", ""),
+    ]
+    cli.list_sessions.return_value = [MANAGED]
+    manager = _manager(cli, failure_backoff=0.0)
+    # configure_logging() pins the package logger at INFO in other tests.
+    with caplog.at_level(logging.DEBUG, logger="clearml_colab_autoscaler"):
+        manager.start(MANAGED.name, max_iterations=4)
+        _join(manager, MANAGED.name)
+    assert _levels(caplog, "heartbeat lost") == [logging.WARNING]
+    assert _levels(caplog, "still lost") == [logging.DEBUG]
+    assert _levels(caplog, "after 2 transient failure(s)") == [logging.INFO]
+    assert manager.transient_failure_count(MANAGED.name) == 0
+
+
+def test_non_transient_heartbeat_errors_stay_at_warning(
+    caplog: pytest.CaptureFixture[str],
+) -> None:
+    cli = MagicMock()
+    cli.exec_file.side_effect = ColabCommandError("NameError: name 'x' is not defined")
+    cli.list_sessions.return_value = [MANAGED]
+    manager = _manager(cli, failure_backoff=0.0)
+    # configure_logging() pins the package logger at INFO in other tests.
+    with caplog.at_level(logging.DEBUG, logger="clearml_colab_autoscaler"):
+        manager.start(MANAGED.name, max_iterations=3)
+        _join(manager, MANAGED.name)
+    assert _levels(caplog, "heartbeat failed") == [logging.WARNING] * 3
+    assert "still lost" not in caplog.text
+    assert manager.transient_failure_count(MANAGED.name) == 0
+
+
+def test_reaching_max_misses_is_a_warning(caplog: pytest.CaptureFixture[str]) -> None:
+    cli = MagicMock()
+    cli.exec_file.return_value = CommandResult(0, "ok", "")
+    cli.list_sessions.return_value = []
+    manager = _manager(cli, max_consecutive_misses=2, failure_backoff=0.0)
+    # configure_logging() pins the package logger at INFO in other tests.
+    with caplog.at_level(logging.DEBUG, logger="clearml_colab_autoscaler"):
+        manager.start(MANAGED.name, max_iterations=5)
+        _join(manager, MANAGED.name)
+    missing = [
+        record for record in caplog.records if "missing from colab sessions" in record.getMessage()
+    ]
+    assert [record.levelno for record in missing] == [logging.INFO, logging.WARNING]
+    assert "stopping its keepalive" in missing[-1].getMessage()
+    assert manager.miss_count(MANAGED.name) == 2
