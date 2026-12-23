@@ -363,7 +363,7 @@ def collect_status(config: ScalerConfig, timeout: float = 10.0) -> dict[str, Any
             task = _get(worker, "task")
             task_id = str(_get(task, "id") or "") if not isinstance(task, str) else task
             if not task_id:
-                task_id = None
+                task_id = ""
             online = _is_online(worker, now, config.worker_online_timeout_seconds)
             workers.append(
                 {

@@ -63,6 +63,19 @@ _HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
     """Reconcile ClearML demand with a capped pool of managed Colab sessions."""
 
+    # Declared so the mixins in recovery, upgrade, and spin-up can be checked
+    # without importing this module's body (which imports them).
+    config: ScalerConfig
+    driver: ColabDriver
+    api_client: Any
+    keepalive: KeepaliveManager
+    dry_run: bool
+    logger: logging.Logger
+    state: ScalerState
+    _clock: Callable[[], float]
+    _last_ghost_scan: float
+    _orphan_query_this_tick: bool
+
     def __init__(
         self,
         config: ScalerConfig,
@@ -110,6 +123,14 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
     def attach_observability(self, server: ObservabilityServer | MetricsStore) -> None:
         """Publish a snapshot after every tick to this store (and its server)."""
         self._observability = server
+
+    def _metrics_store(self) -> MetricsStore:
+        """The store behind whatever is attached; a bare store stands in for a server."""
+        target = self._observability
+        if isinstance(target, ObservabilityServer):
+            return target.store
+        assert isinstance(target, MetricsStore), "no metrics store attached"
+        return target
 
     def attach_webhooks(self, alerter: WebhookAlerter) -> None:
         """Forward selected events to this alerter after every tick."""
@@ -311,7 +332,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
             )
             snapshot.last_tick_duration_seconds = duration
             snapshot.clearml_ok = clearml_ok
-        self._observability.record(
+        self._metrics_store().record(
             snapshot,
             spin_ups=self._spin_up_counts(actions),
             recoveries=self._recovery_counts(actions),
@@ -428,7 +449,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
     ) -> list[ScalerAction]:
         actions: list[ScalerAction] = []
         by_session = {self._session_of(worker): worker for worker in managed}
-        idle_candidates: list[tuple[float, str]] = []
+        idle_candidates: list[tuple[float, str, Any]] = []
         for session in sessions:
             name = session.name
             if not name.startswith(self.config.session_prefix) or name in planned_down:

@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import signal
+import signal as _signal
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -305,8 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     def _on_signal(signum: int, _frame: object) -> None:
         stop.set()
 
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        previous[signum] = signal.signal(signum, _on_signal)
+    for signum in (_signal.SIGINT, _signal.SIGTERM):
+        previous[signum] = _signal.signal(signum, _on_signal)
     try:
         api_client = build_api_client(args.config_file or None)
         cache = DatasetCache(
@@ -344,5 +344,5 @@ def main(argv: list[str] | None = None) -> int:
             if args.once or stop.wait(max(0.0, args.poll_interval)):
                 return 0
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
+        for installed_signum, previous_handler in previous.items():
+            _signal.signal(installed_signum, previous_handler)

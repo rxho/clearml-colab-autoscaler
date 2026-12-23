@@ -111,17 +111,18 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
     resource_name = attr.ib(default="gpu")
     tpu_resource_name = attr.ib(default="tpu")
     tier_fallback = attr.ib(factory=lambda: ["L4", "G4", "T4"])
-    tier_queues = attr.ib(factory=dict)
-    high_mem_tiers = attr.ib(factory=list)
+    # Keys are tier names; values are queue names.
+    tier_queues = attr.ib(factory=dict, type=dict[str, list[str]])
+    high_mem_tiers = attr.ib(factory=list, type=list[str])
     max_account_l4 = attr.ib(default=2)
     max_account_tpu = attr.ib(default=1)
     create_request_timeout_seconds = attr.ib(default=DEFAULT_CREATE_REQUEST_TIMEOUT)
     orphan_cleanup_delay_seconds = attr.ib(default=60.0)
     clock = attr.ib(default=None)
-    accounts = attr.ib(factory=list)
+    accounts = attr.ib(factory=list, type=list[Any])
     account_selection_policy = attr.ib(default="highest_balance")
     account_tier_cooldown_seconds = attr.ib(default=120.0)
-    queue_tier_fallback = attr.ib(factory=dict)
+    queue_tier_fallback = attr.ib(factory=dict, type=dict[str, str])
     queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
     cli = attr.ib(default=None)
     keepalive_manager = attr.ib(default=None)
@@ -144,8 +145,8 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
         default="git+https://github.com/rxho/clearml-colab-autoscaler.git"
     )
     data_install_aria2 = attr.ib(default=True)
-    data_local_map = attr.ib(factory=dict)
-    data_local_search_dirs = attr.ib(factory=list)
+    data_local_map = attr.ib(factory=dict, type=dict[str, str])
+    data_local_search_dirs = attr.ib(factory=list, type=list[str])
 
     def _data_env(self) -> dict[str, str]:
         """Cache settings inherited by tasks calling ``ensure_datasets()``."""
@@ -242,7 +243,7 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
         return 'echo "${COLAB_SESSION_NAME:-unknown}"'
 
     @property
-    def logger(self) -> logging.Logger:  # type: ignore[override]
+    def logger(self) -> logging.Logger:
         scaler = getattr(self, "scaler", None)
         scaler_logger = getattr(scaler, "logger", None) if scaler is not None else None
         if scaler_logger is not None:
@@ -386,13 +387,15 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
 
         return sorted(rotated, key=sort_key)
 
-    def spin_up_worker(
+    def spin_up_worker(  # type: ignore[override]
         self,
         resource: dict,
         worker_prefix: str,
         queue_name: str,
         task_id: str,
     ) -> str | None:
+        # ClearML types the base hook as returning None; the scaler reads the
+        # session name this returns.
         tiers = self.resolve_tiers(resource)
         multi = self.is_multi_account
         account_balances: dict[str, float] = dict(resource.get("account_balances") or {})

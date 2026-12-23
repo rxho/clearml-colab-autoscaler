@@ -144,7 +144,7 @@ def configure_logging() -> None:
         root.addHandler(handler)
 
 
-def make_api_client(config: ScalerConfig) -> object:
+def make_api_client(config: ScalerConfig) -> Any:
     apply_clearml_env(config)
     from clearml.backend_api.session.client import APIClient
 

@@ -124,7 +124,7 @@ class RedactFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.args:
-            record.args = redact_args(record.args)
+            record.args = redact_args(record.args)  # type: ignore[assignment]
         elif isinstance(record.msg, str):
             record.msg = redact(record.msg)
         return True

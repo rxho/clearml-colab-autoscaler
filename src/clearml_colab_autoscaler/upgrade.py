@@ -14,14 +14,14 @@ from .recovery import _artifact_keys, _clone_task_id
 from .redact import redact
 
 if TYPE_CHECKING:
-    pass
+    from .scaler import ColabPoolScaler
 
 
 class UpgradeMixin:
     """Acquire-first GPU upgrade state machine."""
 
     def _reconcile_upgrades(
-        self,
+        self: ColabPoolScaler,
         sessions: list[ColabSession],
         managed: list[Any],
         external: list[Any],
@@ -96,7 +96,9 @@ class UpgradeMixin:
             )
         ]
 
-    def _upgrade_candidate(self, managed: list[Any], now: float) -> tuple[str, str] | None:
+    def _upgrade_candidate(
+        self: ColabPoolScaler, managed: list[Any], now: float
+    ) -> tuple[str, str] | None:
         for worker in managed:
             session_name = self._session_of(worker)
             if not session_name or session_name in self.state.migrations:
@@ -119,7 +121,9 @@ class UpgradeMixin:
             return session_name, task_id
         return None
 
-    def _reusable_upgrade_target(self, managed: list[Any], external: list[Any]) -> str | None:
+    def _reusable_upgrade_target(
+        self: ColabPoolScaler, managed: list[Any], external: list[Any]
+    ) -> str | None:
         for worker in managed:
             if _task_id(worker) is not None:
                 continue
@@ -137,7 +141,7 @@ class UpgradeMixin:
                 return str(_get(worker, "id") or "")
         return None
 
-    def _upgrade_probe_allowed(self, now: float) -> bool:
+    def _upgrade_probe_allowed(self: ColabPoolScaler, now: float) -> bool:
         upgrade_lane = ",".join(str(tier) for tier in self.config.upgrade_to_tiers)
         if self._lane_cooldown_remaining(upgrade_lane, now) > 0:
             return False
@@ -146,7 +150,7 @@ class UpgradeMixin:
             return True
         return now - float(last) >= self.config.upgrade_probe_interval_seconds
 
-    def _probe_upgrade_target(self, now: float) -> str | None:
+    def _probe_upgrade_target(self: ColabPoolScaler, now: float) -> str | None:
         resource = self._spin_up_resource(
             self.config.upgrade_to_tiers,
             queues=[self.config.upgrade_queue],
@@ -167,7 +171,7 @@ class UpgradeMixin:
         return session_name
 
     def _start_source_stop(
-        self,
+        self: ColabPoolScaler,
         source: str,
         task_id: str,
         target: str,
@@ -190,7 +194,7 @@ class UpgradeMixin:
         self.api_client.tasks.stop(task=task_id, status_reason="Upgrading GPU tier")
 
     def _advance_migration(
-        self,
+        self: ColabPoolScaler,
         key: str,
         sessions: list[ColabSession],
         managed: list[Any],
@@ -223,7 +227,7 @@ class UpgradeMixin:
         return []
 
     def _wait_for_upgrade_target(
-        self,
+        self: ColabPoolScaler,
         key: str,
         record: dict[str, Any],
         managed: list[Any],
@@ -259,7 +263,7 @@ class UpgradeMixin:
         return []
 
     def _poll_source_stop(
-        self,
+        self: ColabPoolScaler,
         key: str,
         record: dict[str, Any],
         managed: list[Any],
@@ -291,7 +295,7 @@ class UpgradeMixin:
         return []
 
     def _source_worker_running(
-        self,
+        self: ColabPoolScaler,
         managed: list[Any],
         record: dict[str, Any],
         task_id: str,
@@ -302,7 +306,7 @@ class UpgradeMixin:
                 return True
         return False
 
-    def _parent_artifact_names(self, source_task: Any, task_id: str) -> list[str]:
+    def _parent_artifact_names(self: ColabPoolScaler, source_task: Any, task_id: str) -> list[str]:
         execution = _get(source_task, "execution")
         names = _artifact_keys(_get(execution, "artifacts"))
         if names:
@@ -315,7 +319,7 @@ class UpgradeMixin:
         return names
 
     def _clone_and_enqueue(
-        self,
+        self: ColabPoolScaler,
         key: str,
         record: dict[str, Any],
         source_task: Any = None,
@@ -340,7 +344,7 @@ class UpgradeMixin:
         ]
 
     def _verify_upgrade_cutover(
-        self,
+        self: ColabPoolScaler,
         key: str,
         record: dict[str, Any],
         sessions: list[ColabSession],
@@ -399,7 +403,7 @@ class UpgradeMixin:
             return [ScalerAction("UPGRADE_ABORTED", task_id=new_task, detail="verify timeout")]
         return []
 
-    def _abandon_migration(self, key: str, reason: str) -> None:
+    def _abandon_migration(self: ColabPoolScaler, key: str, reason: str) -> None:
         record = self.state.migrations.pop(key, None) or {}
         source = str(record.get("source_session") or key)
         session = self.state.sessions.get(source)
@@ -408,13 +412,15 @@ class UpgradeMixin:
             session["draining"] = False
         self.logger.warning("upgrade abandoned for %s: %s", source, reason)
 
-    def _source_is_idle(self, managed: list[Any], session_name: str) -> bool:
+    def _source_is_idle(self: ColabPoolScaler, managed: list[Any], session_name: str) -> bool:
         for worker in managed:
             if self._session_of(worker) == session_name:
                 return _task_id(worker) is None
         return False
 
-    def _upgrade_capacity_allows_probe(self, sessions: list[ColabSession], now: float) -> bool:
+    def _upgrade_capacity_allows_probe(
+        self: ColabPoolScaler, sessions: list[ColabSession], now: float
+    ) -> bool:
         prefix = self.config.session_prefix
         listed = {session.name for session in sessions if session.name.startswith(prefix)}
         booting = {
@@ -424,7 +430,7 @@ class UpgradeMixin:
         }
         return len(listed | booting) <= self.config.max_workers
 
-    def _upgrade_tier_queues(self) -> dict[str, list[str]]:
+    def _upgrade_tier_queues(self: ColabPoolScaler) -> dict[str, list[str]]:
         upgrade_queue = self.config.upgrade_queue
         mapping: dict[str, list[str]] = {}
         for tier in self.config.upgrade_to_tiers:
@@ -435,7 +441,7 @@ class UpgradeMixin:
         return mapping
 
     def _upgrade_target_running(
-        self,
+        self: ColabPoolScaler,
         managed: list[Any],
         external: list[Any],
         task_id: str,
@@ -454,13 +460,13 @@ class UpgradeMixin:
                 return True
         return False
 
-    def _worker_running(self, managed: list[Any], task_id: str) -> Any:
+    def _worker_running(self: ColabPoolScaler, managed: list[Any], task_id: str) -> Any:
         for worker in managed:
             if _task_id(worker) == task_id:
                 return worker
         return None
 
-    def _fetch_task(self, task_id: str) -> Any:
+    def _fetch_task(self: ColabPoolScaler, task_id: str) -> Any:
         try:
             response = self.api_client.tasks.get_by_id(task=task_id)
         except TypeError:
@@ -471,5 +477,5 @@ class UpgradeMixin:
             task = inner
         return task
 
-    def _task_status(self, task_id: str) -> str:
+    def _task_status(self: ColabPoolScaler, task_id: str) -> str:
         return str(_get(self._fetch_task(task_id), "status") or "").lower()

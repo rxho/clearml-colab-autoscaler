@@ -149,11 +149,11 @@ def find_oauth_config(colab_bin: str, explicit: str | None = None) -> Path:
             return candidate
     try:
         interpreter = _resolve_colab_python(colab_bin)
-        package_dir = _package_dir_from_interpreter(interpreter)
+        resolved: str | None = _package_dir_from_interpreter(interpreter)
     except ColabError:
-        package_dir = None
-    if package_dir:
-        candidate = Path(package_dir) / OAUTH_CONFIG_NAME
+        resolved = None
+    if resolved:
+        candidate = Path(resolved) / OAUTH_CONFIG_NAME
         if candidate.is_file():
             return candidate
     raise AuthError(

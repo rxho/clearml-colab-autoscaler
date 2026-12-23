@@ -18,7 +18,7 @@ from .colab_cli import ColabCLI, ColabSession
 from .redact import redact
 
 if TYPE_CHECKING:
-    pass
+    from .driver import ColabDriver
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class OrphanWatchMixin:
     """Cleanup of Colab endpoints left behind by a failed ``colab new``."""
 
     def _watch_delayed_orphan(
-        self,
+        self: ColabDriver,
         session_name: str,
         tier: str,
         before_endpoints: set[str],
@@ -55,7 +55,7 @@ class OrphanWatchMixin:
             self._pending_orphan_watches.append(watch)
 
     def reap_delayed_orphans(
-        self,
+        self: ColabDriver,
         sessions: list[ColabSession],
         now: float,
         *,
@@ -125,7 +125,7 @@ class OrphanWatchMixin:
         return cleaned
 
     def _cleanup_post_create_orphan(
-        self,
+        self: ColabDriver,
         *,
         session_name: str,
         tier: str,

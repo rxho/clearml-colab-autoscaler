@@ -78,7 +78,9 @@ def _artifact_keys(artifacts: Any) -> list[str]:
 class OrphanRecoveryMixin:
     """Task recovery shared by the shutdown race and the ghost-worker sweep."""
 
-    def _register_stopped_worker(self, session_name: str, record: dict[str, Any]) -> str:
+    def _register_stopped_worker(
+        self: ColabPoolScaler, session_name: str, record: dict[str, Any]
+    ) -> str:
         """Remember the dead worker's id so its last dequeue can be recovered."""
         worker_id = str(record.get("worker_id") or "") or self._fallback_worker_id(
             session_name, record
@@ -92,7 +94,9 @@ class OrphanRecoveryMixin:
         }
         return worker_id
 
-    def _fallback_worker_id(self, session_name: str, record: dict[str, Any]) -> str:
+    def _fallback_worker_id(
+        self: ColabPoolScaler, session_name: str, record: dict[str, Any]
+    ) -> str:
         tier = str(record.get("tier") or "").upper() or self._session_tier(session_name)
         if not tier:
             return ""
@@ -106,7 +110,7 @@ class OrphanRecoveryMixin:
             return ""
 
     def _recover_stopped_worker_tasks(
-        self,
+        self: ColabPoolScaler,
         queues: dict[str, Any],
         now: float,
         sessions: list[ColabSession] | None = None,
@@ -173,9 +177,9 @@ class OrphanRecoveryMixin:
             return []
         self._orphan_query_this_tick = True
         migrated = set(self.state.migrations)
-        for record in self.state.migrations.values():
-            migrated.add(str(record.get("old_task_id") or ""))
-            migrated.add(str(record.get("new_task_id") or ""))
+        for migration_record in self.state.migrations.values():
+            migrated.add(str(migration_record.get("old_task_id") or ""))
+            migrated.add(str(migration_record.get("new_task_id") or ""))
         actions: list[ScalerAction] = []
         ghosts: dict[str, float] = {}
         prefix = f"{self.config.workers_prefix}:"
@@ -206,7 +210,7 @@ class OrphanRecoveryMixin:
                         )
                     )
                     continue
-                record = dict(record)
+                target = dict(record)
             elif (
                 sessions is not None
                 and can_sweep_ghosts
@@ -219,13 +223,13 @@ class OrphanRecoveryMixin:
                     ghosts[task_id] = first_seen
                     continue
                 session_name = last_worker.rsplit(":", 1)[-1]
-                record = dict(self.state.sessions.get(session_name) or {})
-                record.setdefault("session_name", session_name)
-                record.setdefault("queues", list(self.config.queues))
+                target = dict(self.state.sessions.get(session_name) or {})
+                target.setdefault("session_name", session_name)
+                target.setdefault("queues", list(self.config.queues))
                 ghosts[task_id] = first_seen
             else:
                 continue
-            action = self._recover_orphan_task(task, task_id, last_worker, record, queues, now)
+            action = self._recover_orphan_task(task, task_id, last_worker, target, queues, now)
             if action is not None:
                 actions.append(action)
                 ghosts.pop(task_id, None)
@@ -233,7 +237,7 @@ class OrphanRecoveryMixin:
             self.state.ghost_tasks = ghosts
         return actions
 
-    def _lineage_attempt(self, task_id: str) -> tuple[int, str]:
+    def _lineage_attempt(self: ColabPoolScaler, task_id: str) -> tuple[int, str]:
         """(attempt number of this task, root task of its lineage).
 
         A clone inherits its lineage from the parent record that names it as
@@ -255,7 +259,7 @@ class OrphanRecoveryMixin:
         return int(entry.get("attempt") or 1), str(entry.get("root_task_id") or task_id)
 
     def _recover_orphan_task(
-        self,
+        self: ColabPoolScaler,
         task: Any,
         task_id: str,
         last_worker: str,
@@ -386,7 +390,7 @@ class OrphanRecoveryMixin:
         return self._recover_stopped_worker_tasks(queues, now, sessions, managed, sweep=True)
 
     def _orphan_target_queue(
-        self,
+        self: ColabPoolScaler,
         task: Any,
         record: dict[str, Any],
         queues: dict[str, Any],
@@ -410,7 +414,7 @@ class OrphanRecoveryMixin:
                 return queue_name
         return self.config.queues[0]
 
-    def _restore_org_pip(self, new_task: str, source_task: Any) -> None:
+    def _restore_org_pip(self: ColabPoolScaler, new_task: str, source_task: Any) -> None:
         """Cross-worker clones inherit the agent's resolved pip dump; restore org_pip."""
         try:
             org_pip = _org_pip_requirements(source_task)
@@ -439,7 +443,7 @@ class OrphanRecoveryMixin:
             )
 
     def _recover_orphans(
-        self,
+        self: ColabPoolScaler,
         sessions: list[ColabSession],
         managed: list[Any],
         queues: dict[str, Any],
@@ -477,7 +481,7 @@ class OrphanRecoveryMixin:
         return actions
 
     def _forget_missing(
-        self,
+        self: ColabPoolScaler,
         sessions: list[ColabSession],
         queues: dict[str, Any] | None = None,
     ) -> list[ScalerAction]:

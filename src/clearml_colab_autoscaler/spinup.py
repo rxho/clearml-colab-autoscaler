@@ -14,17 +14,17 @@ from .common import ScalerAction, _SpinUpResult
 from .redact import redact
 
 if TYPE_CHECKING:
-    pass
+    from .scaler import ColabPoolScaler
 
 
 class AsyncSpinUpMixin:
     """Non-blocking per-lane spin-up engine."""
 
-    def inflight_lanes(self) -> set[str]:
+    def inflight_lanes(self: ColabPoolScaler) -> set[str]:
         with self._inflight_lock:
             return set(self._inflight)
 
-    def _inflight_tiers(self) -> set[str]:
+    def _inflight_tiers(self: ColabPoolScaler) -> set[str]:
         return {
             tier.strip().upper()
             for lane in self.inflight_lanes()
@@ -32,7 +32,7 @@ class AsyncSpinUpMixin:
             if tier.strip()
         }
 
-    def _reap_inflight_spin_ups(self) -> list[ScalerAction]:
+    def _reap_inflight_spin_ups(self: ColabPoolScaler) -> list[ScalerAction]:
         with self._inflight_lock:
             completed = list(self._completed_spin_ups)
             self._completed_spin_ups.clear()
@@ -73,7 +73,7 @@ class AsyncSpinUpMixin:
         return actions
 
     def _run_async_spin_up(
-        self, lane: str, queue_name: str, resource: dict[str, Any], detail: str
+        self: ColabPoolScaler, lane: str, queue_name: str, resource: dict[str, Any], detail: str
     ) -> None:
         session_name = None
         metadata: dict[str, Any] = {}

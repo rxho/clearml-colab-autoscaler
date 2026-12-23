@@ -172,8 +172,8 @@ def parse_usage(stdout: str) -> ColabUsage:
     rate = _USAGE_RATE_RE.search(stdout)
     assignments = _USAGE_ASSIGNMENTS_RE.search(stdout)
     found = (("balance", balance), ("usage rate", rate), ("assignments", assignments))
-    missing = [name for name, match in found if match is None]
-    if missing:
+    if balance is None or rate is None or assignments is None:
+        missing = [name for name, match in found if match is None]
         raise ColabTransientError(f"colab usage output missing {', '.join(missing)}")
     return ColabUsage(
         balance=float(balance.group(1)),

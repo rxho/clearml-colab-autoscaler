@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import time
 from contextlib import redirect_stdout
 from ipaddress import ip_address
@@ -591,10 +592,11 @@ def test_status_rejects_a_broken_config(tmp_path: Path) -> None:
 
 
 def test_version_matches_the_package_metadata_and_changelog() -> None:
-    import tomllib
-
     root = Path(__file__).resolve().parents[1]
-    metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == __version__
+    # Read with a regex rather than tomllib, which only exists on 3.11+.
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    declared = re.search(r'^version = "([^"]+)"$', pyproject, flags=re.MULTILINE)
+    assert declared is not None
+    assert declared.group(1) == __version__
     # The release workflow extracts this exact heading for the GitHub release.
     assert f"## [{__version__}]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")

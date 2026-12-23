@@ -20,7 +20,7 @@ import logging
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -69,7 +69,7 @@ def family(
 
 
 def counter_family(
-    name: str, help_text: str, counter: Counter[tuple[str, ...]], keys: list[str]
+    name: str, help_text: str, counter: Mapping[tuple[str, ...], float], keys: list[str]
 ) -> str:
     lines = [f"# HELP {name} {help_text}", f"# TYPE {name} counter"]
     for values, count in sorted(counter.items()):
@@ -169,14 +169,14 @@ class MetricsStore:
         self._lock = threading.Lock()
         self._snapshot = TickSnapshot()
         self._started_at = self._clock()
-        self.spin_up_total: Counter[tuple[str, str, str]] = Counter()
-        self.orphan_recoveries_total: Counter[tuple[str]] = Counter()
+        self.spin_up_total: Counter[tuple[str, ...]] = Counter()
+        self.orphan_recoveries_total: Counter[tuple[str, ...]] = Counter()
 
     def record(
         self,
         snapshot: TickSnapshot | None = None,
         *,
-        spin_ups: Iterable[tuple[str, str, str]] = (),
+        spin_ups: Iterable[tuple[str, ...]] = (),
         recoveries: Iterable[str] = (),
         now: float | None = None,
         colab_ok: bool | None = None,
@@ -223,8 +223,8 @@ class MetricsStore:
     def render(self, stale_seconds: float = 120.0) -> str:
         with self._lock:
             snapshot = self._snapshot
-            spin_ups = Counter(self.spin_up_total)
-            recoveries = Counter(self.orphan_recoveries_total)
+            spin_ups: Counter[tuple[str, ...]] = Counter(self.spin_up_total)
+            recoveries: Counter[tuple[str, ...]] = Counter(self.orphan_recoveries_total)
         active: Counter[tuple[str, str, str]] = Counter()
         for session in snapshot.sessions:
             active[(session["account"], session["tier"], session["managed"])] += 1

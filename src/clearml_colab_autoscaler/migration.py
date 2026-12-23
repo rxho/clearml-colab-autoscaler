@@ -18,7 +18,7 @@ import shutil
 import signal
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger("clearml_colab_autoscaler.migration")
 
@@ -50,7 +50,7 @@ class MigrationHelper:
         self.install_signal_handlers()
         return self
 
-    def __exit__(self, *_exc: object) -> bool:
+    def __exit__(self, *_exc: object) -> Literal[False]:
         self.close()
         return False
 

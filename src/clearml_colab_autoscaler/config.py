@@ -540,11 +540,12 @@ class ScalerConfig:
         )
         if self.min_cu_balance < 0 or self.high_tier_min_cu_balance < 0:
             raise ConfigError("min_cu_balance and high_tier_min_cu_balance must be >= 0")
-        for label, value in (
+        for label, pct in (
             ("underutil_gpu_pct", self.underutil_gpu_pct),
             ("underutil_power_pct", self.underutil_power_pct),
         ):
-            if not 0 <= value <= 100:
+            pct = float(pct)
+            if not 0 <= pct <= 100:
                 raise ConfigError(f"{label} must be between 0 and 100")
         if self.data_min_free_gb < 0:
             raise ConfigError("data_min_free_gb must be >= 0")

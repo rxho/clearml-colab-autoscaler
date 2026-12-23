@@ -36,10 +36,11 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from tarfile import TarInfo
 from typing import Any
 
 import yaml
@@ -184,7 +185,9 @@ def parse_dataset_specs(raw: Any) -> dict[str, DatasetSpec]:
             raise DatasetValidationError(f"invalid datasets configuration: {exc}") from exc
     if not isinstance(raw, Mapping):
         raise DatasetValidationError("datasets configuration must be a mapping")
-    entries = raw.get("datasets") if isinstance(raw.get("datasets"), Mapping) else raw
+    entries: object = raw.get("datasets") if isinstance(raw.get("datasets"), Mapping) else raw
+    if not isinstance(entries, Mapping):
+        raise DatasetValidationError("datasets configuration must be a mapping")
     specs: dict[str, DatasetSpec] = {}
     for key, value in entries.items():
         name = str(key)
@@ -513,20 +516,20 @@ def _extract_archive(archive: Path, unpack_dir: Path, fmt: str, strip: int) -> N
         return
     with tarfile.open(archive, "r:*") as bundle:
         members = bundle.getmembers()
-        for member in members:
-            _validate_member_path(member.name)
-            if member.issym() or member.islnk():
-                _validate_link_target(member.name, member.linkname, unpack_dir)
+        for entry in members:
+            _validate_member_path(entry.name)
+            if entry.issym() or entry.islnk():
+                _validate_link_target(entry.name, entry.linkname, unpack_dir)
         if strip:
-            adjusted = []
-            for member in members:
-                parts = [part for part in member.name.split("/") if part]
+            stripped: list[TarInfo] = []
+            for entry in members:
+                parts = [part for part in entry.name.split("/") if part]
                 if len(parts) <= strip:
                     continue
-                member.name = "/".join(parts[strip:])
-                if member.name:
-                    adjusted.append(member)
-            members = adjusted
+                entry.name = "/".join(parts[strip:])
+                if entry.name:
+                    stripped.append(entry)
+            members = stripped
         bundle.extractall(unpack_dir, members=members, filter="data")
 
 
@@ -556,7 +559,7 @@ class DatasetCache:
         mount_root: str | Path | None = None,
         *,
         local_map: Mapping[str, str | Path] | None = None,
-        local_search_dirs: list[str | Path] | None = None,
+        local_search_dirs: Sequence[str | Path] | None = None,
         min_free_gb: float = 5.0,
         min_free_pct: float = 5.0,
         max_cache_gb: float = 0.0,
@@ -1136,7 +1139,7 @@ def ensure_datasets(
     cache_root: str | Path | None = None,
     mount_root: str | Path | None = None,
     local_map: Mapping[str, str | Path] | None = None,
-    local_search_dirs: list[str | Path] | None = None,
+    local_search_dirs: Sequence[str | Path] | None = None,
     min_free_gb: float | None = None,
     min_free_pct: float | None = None,
     connections: int | None = None,
@@ -1151,7 +1154,7 @@ def ensure_datasets(
         if local_map is not None
         else parse_local_map_env(env.get("CLEARML_DATA_LOCAL_MAP"))
     )
-    resolved_search_dirs = (
+    resolved_search_dirs: Sequence[str | Path] | None = (
         local_search_dirs
         if local_search_dirs is not None
         else parse_search_dirs_env(env.get("CLEARML_DATA_SEARCH_DIRS"))
