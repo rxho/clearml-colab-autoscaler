@@ -80,6 +80,22 @@ scaler:
   max_orphan_recoveries: 3
   # Forward redacted warnings and lifecycle events to the monitor task console.
   monitor_forward_logs: true
+  # Opt-in HTTP endpoints, standard library only. 0 disables the server.
+  # /healthz answers 200 while ticks are fresh and ClearML is reachable, 503
+  # otherwise; /metrics exposes Prometheus text. Bind 127.0.0.1 to keep the
+  # endpoints local, or put them behind a firewall: they need no auth.
+  metrics_port: 0
+  metrics_bind: 0.0.0.0
+  # A tick older than this makes /healthz answer 503.
+  health_stale_seconds: 120
+  # Opt-in alerts to a chat webhook. The URL is a credential: it is redacted
+  # from every log line. Formats: generic, slack, discord, feishu.
+  webhook_url: ""
+  webhook_format: generic
+  # The same event about the same worker, queue, or task is sent at most this
+  # often, so a stuck pool cannot flood a channel.
+  webhook_cooldown_seconds: 1800
+  webhook_timeout_seconds: 10
   # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.
   queues:
     - gpu-high-p0

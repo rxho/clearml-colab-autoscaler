@@ -29,6 +29,9 @@ class ColabAccountConfig:
     enabled: bool = True
 
 
+WEBHOOK_FORMATS = frozenset({"generic", "slack", "discord", "feishu"})
+
+
 class ConfigError(ValueError):
     """Raised when a config file or override is invalid."""
 
@@ -107,6 +110,13 @@ _FIELD_NAMES = {
     "orphan_cleanup_delay_seconds",
     "ghost_worker_grace_seconds",
     "max_orphan_recoveries",
+    "metrics_port",
+    "metrics_bind",
+    "health_stale_seconds",
+    "webhook_url",
+    "webhook_format",
+    "webhook_cooldown_seconds",
+    "webhook_timeout_seconds",
     "monitor_forward_logs",
     "enable_data_prefetch",
     "data_cache_root",
@@ -212,6 +222,13 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "orphan_cleanup_delay_seconds": "orphan_cleanup_delay_seconds",
         "ghost_worker_grace_seconds": "ghost_worker_grace_seconds",
         "max_orphan_recoveries": "max_orphan_recoveries",
+        "metrics_port": "metrics_port",
+        "metrics_bind": "metrics_bind",
+        "health_stale_seconds": "health_stale_seconds",
+        "webhook_url": "webhook_url",
+        "webhook_format": "webhook_format",
+        "webhook_cooldown_seconds": "webhook_cooldown_seconds",
+        "webhook_timeout_seconds": "webhook_timeout_seconds",
         "monitor_forward_logs": "monitor_forward_logs",
         "state_dir": "state_dir",
     },
@@ -354,6 +371,13 @@ class ScalerConfig:
     orphan_cleanup_delay_seconds: float = 60.0
     ghost_worker_grace_seconds: float = 120.0
     max_orphan_recoveries: int = 3
+    metrics_port: int = 0
+    metrics_bind: str = "0.0.0.0"
+    health_stale_seconds: float = 120.0
+    webhook_url: str = ""
+    webhook_format: str = "generic"
+    webhook_cooldown_seconds: float = 1800.0
+    webhook_timeout_seconds: float = 10.0
     monitor_forward_logs: bool = True
     upgrade_queue: str = "gpu-upgrade"
     upgrade_tag: str = "migratable"
@@ -545,6 +569,20 @@ class ScalerConfig:
             raise ConfigError("ghost_worker_grace_seconds must be >= 0")
         if self.max_orphan_recoveries < 1:
             raise ConfigError("max_orphan_recoveries must be >= 1")
+        if not 0 <= self.metrics_port <= 65535:
+            raise ConfigError("metrics_port must be between 0 and 65535")
+        if self.health_stale_seconds <= 0:
+            raise ConfigError("health_stale_seconds must be > 0")
+        self.webhook_url = str(self.webhook_url).strip()
+        if self.webhook_url and not self.webhook_url.startswith(("http://", "https://")):
+            raise ConfigError("webhook_url must start with http:// or https://")
+        self.webhook_format = str(self.webhook_format).strip().lower()
+        if self.webhook_format not in WEBHOOK_FORMATS:
+            raise ConfigError("webhook_format must be one of " + ", ".join(sorted(WEBHOOK_FORMATS)))
+        if self.webhook_cooldown_seconds < 0:
+            raise ConfigError("webhook_cooldown_seconds must be >= 0")
+        if self.webhook_timeout_seconds <= 0:
+            raise ConfigError("webhook_timeout_seconds must be > 0")
         self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
         if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
             raise ConfigError(
@@ -822,7 +860,8 @@ def config_from_mapping(
     coerced = {key: _coerce(key, value) for key, value in data.items()}
     config = ScalerConfig(**coerced)
     config.validate()
-    register_secrets(config.secret_key, config.git_pass, config.auth_token)
+    # A webhook URL is a credential: it must never appear verbatim in a log.
+    register_secrets(config.secret_key, config.git_pass, config.auth_token, config.webhook_url)
     return config
 
 

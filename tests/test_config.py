@@ -386,3 +386,26 @@ def test_account_config_rejections(tmp_path: Path) -> None:
         ]
     )
     assert [entry.name for entry in ok.resolved_accounts()] == ["a"]
+
+
+def test_metrics_and_webhook_env_overrides(tmp_path: Path) -> None:
+    path = write_yaml(tmp_path, "scaler:\n  queues: [q0]\n")
+    config = load_config(
+        path,
+        environ={
+            "COLAB_SCALER_METRICS_PORT": "9100",
+            "COLAB_SCALER_METRICS_BIND": "127.0.0.1",
+            "COLAB_SCALER_HEALTH_STALE_SECONDS": "60",
+            "COLAB_SCALER_WEBHOOK_URL": "https://example.com/hook/x",
+            "COLAB_SCALER_WEBHOOK_FORMAT": "Slack",
+            "COLAB_SCALER_WEBHOOK_COOLDOWN_SECONDS": "0",
+            "COLAB_SCALER_WEBHOOK_TIMEOUT_SECONDS": "2.5",
+        },
+    )
+    assert config.metrics_port == 9100 and isinstance(config.metrics_port, int)
+    assert config.metrics_bind == "127.0.0.1"
+    assert config.health_stale_seconds == 60.0
+    assert config.webhook_url == "https://example.com/hook/x"
+    assert config.webhook_format == "slack"
+    assert config.webhook_cooldown_seconds == 0.0
+    assert config.webhook_timeout_seconds == 2.5
