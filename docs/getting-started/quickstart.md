@@ -123,8 +123,6 @@ services:
       - ./config/gcloud:/root/.config/gcloud:ro
       - ./data/colab-cli:/root/.config/colab-cli
       - ./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler
-    ports:
-      - "127.0.0.1:9108:9108"                 # host-local; drop when not needed
     networks: [backend]
 ```
 
@@ -140,7 +138,7 @@ docker compose up -d colab-autoscaler
 
 ```bash
 clearml-colab-autoscaler status --config ./config/config.yaml
-curl -fsS http://127.0.0.1:9108/healthz
+docker compose ps colab-autoscaler   # shows (healthy) via container-local /healthz
 ```
 
 `status` is read-only: accounts and balances, managed and unmanaged sessions, workers with their state, and the queue backlog.
