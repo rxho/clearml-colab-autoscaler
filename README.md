@@ -1,6 +1,6 @@
 # clearml-colab-autoscaler
 
-v0.6.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds non-blocking per-lane asynchronous spin-up: slow Colab allocations no longer stall unrelated lanes, recovery, or telemetry, while `--once` remains synchronous. Session metadata is thread-safe and each worker is reconciled on the main thread. Redacted warnings and lifecycle logs are forwarded to the `DevOps / Colab Pool Monitor` console (`monitor_forward_logs`, default on). Failed `colab new` calls also diff endpoint snapshots and clean up only matching newly created named or unnamed `[?]` orphans. Colab create requests now default to a 300-second HTTP timeout, and a 60-second delayed watch reaps late-arriving orphans using existing tick snapshots without racing same-tier allocations. Also adds native Colab TPU queue support (`V5E1` / `V6E1`, strictly isolated from GPU queues so CUDA work never lands on TPUs and vice versa, `--tpu` provisioning, `--cpu-only` agent launch with `PJRT_DEVICE=TPU`, account-wide TPU capping) and artifact-preserving orphan recovery: a task found running on a lost or evicted worker is stopped and cloned (`new_task_parent=<old_id>`, `org_pip` restored) when it has artifacts or iterations, so mid-run evictions never wipe checkpoints. See [Architecture](docs/architecture.md).
+v0.7.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds zero-friction command-line tools `auth login`, `init-queues`, `doctor`, and `status` while the classic flag-only invocation keeps working unchanged, and closes the ghost-worker recovery loop: a task re-enqueued after an eviction can no longer be grabbed by the dying agent, and recovery along one task lineage stops at a configurable cap. See [Architecture](docs/architecture.md) and the [Changelog](CHANGELOG.md).
 
 ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
 
@@ -22,6 +22,7 @@ The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the pub
 - Drains workers at `max_worker_age_hours` (default 15) without killing a running task. The VM stops as soon as it is idle, and any task the worker dequeued during the shutdown race is stopped, reset, and requeued automatically.
 - Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models, and a blocked queue never preempts a worker from the other accelerator family.
 - Native multi-account pools (`colab.accounts`, optional): one scaler reconciles slots across every configured Google account, so there are no double spin-ups. Each account has its own ADC file (`credentials_file` -> `GOOGLE_APPLICATION_CREDENTIALS`) and an isolated `google-colab-cli` session store (`--config`). Allocation fails over to the next account on HTTP 412/503, per-account L4/TPU caps, account-tier cooldowns, or low CU balance, choosing accounts by `account_selection_policy` (`highest_balance`, `priority`, or `round_robin`). Create, bootstrap, keepalive, stop, and orphan cleanup are always routed to the owning account. Omitting `colab.accounts` keeps single-account behavior unchanged.
+- Ghost-worker recovery: a task bound to a managed worker that vanished from both `colab sessions` and ClearML is recovered after `ghost_worker_grace_seconds` (default 120). Recovery waits while the stopped worker is still listed online, so a terminating agent cannot dequeue the fresh task, and stops after `max_orphan_recoveries` (default 3) along one task lineage.
 - Redacted runtime log forwarding sends warnings, errors, and key lifecycle events to the persistent monitor task console; noisy per-tick messages and monitor self-logs are excluded.
 - Post-create orphan cleanup uses pre/post endpoint snapshots and unassigns only new same-tier `[?]` endpoints (or stops the exact newly named session), never siblings or other tiers.
 - Non-blocking per-lane spin-up (`async_spin_up`, default on) launches independent GPU and TPU lanes concurrently without blocking reconciliation. `--once` stays synchronous, and shutdown never kills an in-flight Colab allocation.
@@ -144,6 +145,31 @@ uv run clearml-colab-autoscaler --config /path/to/colab-autoscaler.yaml
 
 `--once` runs a single tick and exits. `--poll-interval` overrides the config interval (default 15 seconds).
 
+The flag-only form above is the `run` subcommand written short; both are equivalent. `--version` prints the version.
+
+## Command line
+
+| Command | What it does |
+| --- | --- |
+| `run` | Reconcile the pool until stopped (the default when only flags are given) |
+| `auth login --out <adc.json>` | Mint a Google ADC file for one Colab account with an OAuth2 PKCE flow, without `gcloud` |
+| `init-queues --config <file>` | Create the ClearML queues the scaler watches that do not exist yet |
+| `doctor --config <file>` | Pre-flight checks: config, `state_dir`, `colab`, ClearML API and queues, worker URLs, each account |
+| `status --config <file>` | Read-only view of accounts, sessions, workers, and queue backlog |
+
+```bash
+# One ADC file per Google account. Refuses to overwrite unless --force is given.
+uv run clearml-colab-autoscaler auth login --out /etc/colab/primary/adc.json
+
+uv run clearml-colab-autoscaler init-queues --config /path/to/colab-autoscaler.yaml --dry-run
+uv run clearml-colab-autoscaler doctor --config /path/to/colab-autoscaler.yaml
+uv run clearml-colab-autoscaler status --config /path/to/colab-autoscaler.yaml --json
+```
+
+`auth login` takes the OAuth client from the installed `google-colab-cli`; no client id or secret is embedded in this
+repository. It writes the file with mode `0600` and never prints tokens. `doctor` exits non-zero when any check
+fails and prints warnings for worker URLs that Colab VMs cannot reach.
+
 ## Docker Compose
 
 `deploy/compose.colab-scaler.yaml` pulls the prebuilt image and does not mount the source tree or install dependencies at startup. Paste the service into the existing ClearML `compose.yaml` and reuse that stack's `backend` network. Add `depends_on: [apiserver]` if the scaler should wait for the API.
@@ -169,6 +195,8 @@ CUDA_VISIBLE_DEVICES='' uv run ruff check src tests
 ```
 
 The unit tests mock `colab` and the ClearML API. They must not create or stop a live session.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit conventions, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities. Releases are cut from `v*` tags; the changelog lives in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

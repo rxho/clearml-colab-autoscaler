@@ -588,3 +588,13 @@ def test_status_rejects_a_broken_config(tmp_path: Path) -> None:
     broken = tmp_path / "broken.yaml"
     broken.write_text("scaler: []\n", encoding="utf-8")
     assert cli.main(["status", "--config", str(broken)]) == 2
+
+
+def test_version_matches_the_package_metadata_and_changelog() -> None:
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert metadata["project"]["version"] == __version__
+    # The release workflow extracts this exact heading for the GitHub release.
+    assert f"## [{__version__}]" in (root / "CHANGELOG.md").read_text(encoding="utf-8")

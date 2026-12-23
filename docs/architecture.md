@@ -293,3 +293,24 @@ monitor task). The low-balance guard only blocks a multi-account pool when no
 account can pay. Session-to-account bindings persist in the state file and are
 restored on restart. With no `colab.accounts`, the driver runs exactly one
 `default` slot and keeps the previous code paths.
+
+## Ghost-worker recovery and the CLI (v0.7.0)
+
+Orphan recovery runs from one routine with two entry points. The shutdown-race
+path handles tasks last seen on a worker the scaler just stopped; while ClearML
+still lists that worker online the recovery is deferred, because the agent inside
+the terminating VM can take one more queue poll and strand a freshly enqueued
+task. The ghost path scans `in_progress` tasks bound to a managed worker that is
+absent from both `colab sessions` and ClearML, starts a grace clock per task, and
+recovers it once `ghost_worker_grace_seconds` have passed. External workers and
+live managed workers are never touched. Every recovery is recorded against the
+task's lineage, and a lineage that reached `max_orphan_recoveries` is left alone
+with an `ORPHAN_RECOVERY_CAP_REACHED` warning. The ghost scan runs at the end of
+a tick, at most every 30 seconds, and never in a tick that already queried after
+a stop, since a result fetched before a stop could miss that final dequeue.
+
+The command line accepts the subcommands `run`, `auth login`, `init-queues`,
+`doctor`, and `status`. A flag-only invocation is parsed as `run`, so existing
+deployments are unaffected. `auth login` performs the OAuth2 PKCE flow itself and
+reads the OAuth client from the `google-colab-cli` installation; `doctor` and
+`status` only read state.
