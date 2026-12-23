@@ -20,8 +20,14 @@ jobs:
         run: CUDA_VISIBLE_DEVICES='' uv sync
       - name: Lint
         run: uv run ruff check src tests
-      - name: Test
-        run: CUDA_VISIBLE_DEVICES='' uv run pytest -v
+      - name: Check formatting
+        run: uv run ruff format --check src tests
+      - name: Type-check
+        run: uv run mypy src
+      - name: Test with coverage
+        run: >
+          CUDA_VISIBLE_DEVICES='' uv run pytest -v
+          --cov=clearml_colab_autoscaler --cov-report=term-missing --cov-fail-under=85
 
   build:
     needs: test
