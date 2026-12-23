@@ -27,5 +27,10 @@ LABEL org.opencontainers.image.source="https://github.com/rxho/clearml-colab-aut
     org.opencontainers.image.description="ClearML CloudDriver plugin and Colab GPU pool autoscaler" \
     org.opencontainers.image.licenses="MIT"
 
+# With metrics disabled the probe exits 0; otherwise /healthz must answer 200.
+COPY scripts/healthcheck.py /usr/local/bin/colab-scaler-healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["python3", "/usr/local/bin/colab-scaler-healthcheck"]
+
 ENTRYPOINT ["clearml-colab-autoscaler"]
 CMD ["--config", "/config/config.yaml"]

@@ -202,6 +202,22 @@ def run(
         scaler.shutdown()
 
 
+def _attach_observability_and_alerts(scaler: ColabPoolScaler, config: ScalerConfig) -> None:
+    """Start /healthz and /metrics when enabled and arm webhook alerting."""
+    if config.metrics_port > 0:
+        from .observability import ObservabilityServer
+
+        server = ObservabilityServer(
+            config.metrics_bind, config.metrics_port, stale_seconds=config.health_stale_seconds
+        )
+        server.start()
+        scaler.attach_observability(server)
+    if config.webhook_url:
+        from .webhooks import WebhookAlerter
+
+        scaler.attach_webhooks(WebhookAlerter.from_config(config))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.command == "auth":
@@ -236,6 +252,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     except Exception as exc:
         logger.error("failed to start scaler: %s", redact(str(exc)))
+        return 1
+    try:
+        # Long-running mode only: --once and --dry-run never open a socket.
+        if not args.once and not args.dry_run:
+            _attach_observability_and_alerts(scaler, config)
+    except Exception as exc:
+        scaler.shutdown()
+        logger.error("failed to start observability: %s", redact(str(exc)))
         return 1
     stop_event = threading.Event()
     previous = install_signal_handlers(stop_event)

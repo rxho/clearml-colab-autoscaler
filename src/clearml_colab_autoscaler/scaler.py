@@ -40,6 +40,7 @@ from .config import ScalerConfig
 from .driver import ColabDriver
 from .keepalive import KeepaliveManager
 from .monitor import PoolMonitor
+from .observability import MetricsStore, ObservabilityServer, snapshot_from_pool
 from .recovery import _DYING_WORKER_DEFER_SECONDS as _DYING_WORKER_DEFER_SECONDS
 from .recovery import _GHOST_SCAN_INTERVAL_SECONDS as _GHOST_SCAN_INTERVAL_SECONDS
 from .recovery import _STOP_RACE_WINDOW_SECONDS as _STOP_RACE_WINDOW_SECONDS
@@ -51,6 +52,7 @@ from .redact import redact
 from .spinup import AsyncSpinUpMixin
 from .state import ScalerState as ScalerState
 from .upgrade import UpgradeMixin
+from .webhooks import WebhookAlerter
 
 logger = logging.getLogger("clearml_colab_autoscaler.scaler")
 
@@ -101,7 +103,17 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
         if self.config.enable_monitor and self.config.monitor_forward_logs and not self.dry_run:
             self.monitor.attach_log_handler()
         self.last_actions: list[ScalerAction] = []
+        self._observability: ObservabilityServer | MetricsStore | None = None
+        self._webhooks: WebhookAlerter | None = None
         self.driver.set_scaler(self)
+
+    def attach_observability(self, server: ObservabilityServer | MetricsStore) -> None:
+        """Publish a snapshot after every tick to this store (and its server)."""
+        self._observability = server
+
+    def attach_webhooks(self, alerter: WebhookAlerter) -> None:
+        """Forward selected events to this alerter after every tick."""
+        self._webhooks = alerter
 
     def reconcile_keepalive(self) -> list[str]:
         """Attach keepalive threads to sessions that survived a restart."""
@@ -128,6 +140,9 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
             )
         self.monitor.flush_logs()
         self.monitor.detach_log_handler()
+        server = self._observability
+        if isinstance(server, ObservabilityServer):
+            server.stop()
 
     def _flush_monitor_logs(self) -> None:
         if self.config.enable_monitor and self.config.monitor_forward_logs and not self.dry_run:
@@ -135,6 +150,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
 
     def tick(self) -> list[ScalerAction]:
         now = self._clock()
+        started = time.monotonic()
         actions: list[ScalerAction] = []
         try:
             sessions = (
@@ -156,6 +172,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
                 actions=actions,
             )
             self._flush_monitor_logs()
+            self._publish(colab_ok=False)
             return actions
 
         actions.extend(self._reap_inflight_spin_ups())
@@ -174,12 +191,17 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
         self._remember_sessions(sessions, now)
         if not self.dry_run:
             self._attach_keepalive(sessions)
-        workers = self._fetch_workers()
-        online = [worker for worker in workers if self._is_online(worker, now)]
-        managed, external = self._split_workers(online)
-        self._clear_booting(managed)
-        self._track_presence(sessions, managed, now)
-        queues = self._load_queues()
+        try:
+            workers = self._fetch_workers()
+            online = [worker for worker in workers if self._is_online(worker, now)]
+            managed, external = self._split_workers(online)
+            self._clear_booting(managed)
+            self._track_presence(sessions, managed, now)
+            queues = self._load_queues()
+        except Exception:
+            # ClearML could not be queried: report it before the tick aborts.
+            self._publish(clearml_ok=False)
+            raise
         planned_down: set[str] = set()
 
         self._orphan_query_this_tick = False
@@ -211,6 +233,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
             actions.extend(
                 self._recover_stopped_worker_tasks(queues, now, sessions, managed, sweep=True)
             )
+        monitor_alerts: list[dict[str, str]] = []
         if self.config.enable_monitor and not self.dry_run and self._monitor_due(self._clock()):
             monitor_now = self._clock()
             self.state.last_monitor_at = monitor_now
@@ -225,6 +248,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
                     usage=usage,
                     account_usages=self._last_account_usages or None,
                 )
+                monitor_alerts = list(self.state.telemetry.get("alerts") or [])
             except Exception as exc:
                 self.logger.warning("pool monitor failed: %s", redact(str(exc)))
         if not self.dry_run:
@@ -240,7 +264,101 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
             actions=actions,
         )
         self._flush_monitor_logs()
+        self._publish(
+            clearml_ok=True,
+            colab_ok=True,
+            duration=time.monotonic() - started,
+            sessions=sessions,
+            managed=managed,
+            external=external,
+            queues=queues,
+            actions=actions,
+        )
+        if self._webhooks is not None:
+            self._webhooks.forward_tick(
+                actions,
+                self.state,
+                monitor_alerts=monitor_alerts,
+                min_cu_balance=float(self.config.min_cu_balance),
+            )
         return actions
+
+    def _publish(
+        self,
+        *,
+        clearml_ok: bool | None = None,
+        colab_ok: bool = True,
+        duration: float | None = None,
+        sessions: list[ColabSession] | None = None,
+        managed: list[Any] | None = None,
+        external: list[Any] | None = None,
+        queues: dict[str, Any] | None = None,
+        actions: list[ScalerAction] | None = None,
+    ) -> None:
+        """Record health and counters for /healthz and /metrics when attached."""
+        if self._observability is None:
+            return
+        snapshot = None
+        if sessions is not None:
+            snapshot = snapshot_from_pool(
+                state=self.state,
+                sessions=sessions,
+                managed=managed or [],
+                external=external or [],
+                queues=queues or {},
+                accounts_total=self._accounts_total(),
+                session_prefix=self.config.session_prefix,
+            )
+            snapshot.last_tick_duration_seconds = duration
+            snapshot.clearml_ok = clearml_ok
+        self._observability.record(
+            snapshot,
+            spin_ups=self._spin_up_counts(actions),
+            recoveries=self._recovery_counts(actions),
+            colab_ok=colab_ok,
+            clearml_ok=clearml_ok,
+        )
+
+    def _accounts_total(self) -> int:
+        names = getattr(self.driver, "account_names", None)
+        return len(names()) if callable(names) else 1
+
+    def _spin_up_counts(self, actions: list[ScalerAction] | None) -> list[tuple[str, str, str]]:
+        """``(account, tier, result)`` for every spin-up outcome in this tick."""
+        counted: list[tuple[str, str, str]] = []
+        for action in actions or ():
+            if action.kind == "SPIN_UP":
+                record = self.state.sessions.get(action.session_name or "") or {}
+                counted.append(
+                    (
+                        str(record.get("account") or "default"),
+                        str(record.get("tier") or "unknown").upper(),
+                        "success",
+                    )
+                )
+            elif action.kind == "SPIN_UP_FAILED":
+                # No runtime came up, so there is no session to read the tier
+                # from; the queue's lane is the closest truthful label.
+                tiers = self.config.queue_tier_fallback.get(action.queue or "") or (
+                    self.config.tier_fallback
+                )
+                counted.append(("unknown", "/".join(str(tier).upper() for tier in tiers), "failed"))
+        return counted
+
+    def _recovery_counts(self, actions: list[ScalerAction] | None) -> list[str]:
+        counted: list[str] = []
+        recovered = self.state.recovered_orphans
+        for action in actions or ():
+            if action.kind == "ORPHAN_RECOVERY_CAP_REACHED":
+                counted.append("capped")
+            elif action.kind == "RECOVER_ORPHAN_TASK":
+                new_task = str(action.task_id or "")
+                cloned = any(
+                    parent != new_task and entry.get("new_task_id") == new_task
+                    for parent, entry in recovered.items()
+                )
+                counted.append("clone" if cloned else "reset")
+        return counted
 
     def _remember_sessions(self, sessions: list[ColabSession], now: float) -> None:
         for session in sessions:
