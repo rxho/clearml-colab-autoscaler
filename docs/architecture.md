@@ -130,11 +130,12 @@ clearml-colab-autoscaler/
 ├── .gitignore
 ├── .dockerignore
 ├── Dockerfile                    # Prebuilt image: uv base + google-colab-cli + package
-├── pyproject.toml                # uv + hatchling, Python >=3.12, ruff, pytest
+├── pyproject.toml                # uv + hatchling, Python >=3.10, ruff, mypy, pytest-cov
 ├── config.example.yaml           # Complete documented config template (zero secrets)
 ├── .github/
 │   └── workflows/
-│       └── ci-docker.yml         # Test, then publish linux/amd64+arm64 to GHCR
+│       ├── ci-docker.yml         # Test on Python 3.10-3.13, then publish to GHCR
+│       └── release.yml          # Tag-driven release
 ├── deploy/
 │   └── compose.colab-scaler.yaml # Pull-only snippet for an existing ClearML stack
 ├── src/
@@ -144,8 +145,16 @@ clearml-colab-autoscaler/
 │       ├── redact.py
 │       ├── colab_cli.py
 │       ├── keepalive.py
+│       ├── common.py            # ScalerAction and helpers shared by the scaler modules
+│       ├── state.py              # ScalerState
+│       ├── recovery.py           # OrphanRecoveryMixin
+│       ├── upgrade.py            # UpgradeMixin
+│       ├── spinup.py             # AsyncSpinUpMixin
 │       ├── driver.py             # Official ColabDriver(CloudDriver)
-│       ├── scaler.py             # ColabPoolScaler
+│       ├── bootstrap.py          # clearml.conf and bootstrap script rendering
+│       ├── orphan_watch.py       # OrphanWatchMixin
+│       ├── observability.py      # /healthz and Prometheus /metrics
+│       ├── webhooks.py           # Webhook alerts
 │       └── cli.py
 └── tests/
     ├── test_redact.py
@@ -188,7 +197,7 @@ Cost fuses read the last known balance: `min_cu_balance > 0` blocks every new al
 
 Contributors can check the project locally. Tests mock `colab` and the ClearML API, so they do not create or stop a live runtime.
 
-1. `uv sync` installs cleanly with zero errors on Python 3.12+.
+1. `uv sync` installs cleanly with zero errors on Python 3.10 through 3.13.
 2. `CUDA_VISIBLE_DEVICES='' uv run pytest -v` passes the unit tests, explicitly covering:
    - `isinstance(driver, CloudDriver)` and all 5 abstract methods + `from_config` + `WorkerId` regex compatibility.
    - `L4 -> G4 -> T4` tier fallback on `503` / `TooManyAssignmentsError`.
@@ -314,3 +323,36 @@ The command line accepts the subcommands `run`, `auth login`, `init-queues`,
 deployments are unaffected. `auth login` performs the OAuth2 PKCE flow itself and
 reads the OAuth client from the `google-colab-cli` installation; `doctor` and
 `status` only read state.
+
+## Module split, metrics, and alerts (v0.8.0)
+
+`ColabPoolScaler` keeps the tick and the allocation decisions; everything else
+lives in a module it inherits from. `state.py` holds `ScalerState`, the
+persisted record of sessions, booting, migrations, and recovered orphans.
+`recovery.py` holds the shutdown-race and ghost-worker recovery, `upgrade.py`
+the tier-up migration state machine, and `spinup.py` the non-blocking per-lane
+spin-up bookkeeping. `common.py` holds `ScalerAction` and the small helpers
+these modules share. `scaler.py` re-exports the old names, so existing imports
+keep working. `ColabDriver` is split the same way: `bootstrap.py` renders
+`clearml.conf` and the bootstrap script, `orphan_watch.py` owns the delayed
+orphan sweep. Each mixin types `self` as the concrete class and declares
+nothing of its own, so the methods only run on scaler or driver instances.
+
+`observability.py` runs a `ThreadingHTTPServer` on the standard library. A
+`MetricsStore` keeps the last tick's snapshot and cumulative counters under one
+lock; the tick publishes to it after every pass, including the aborted ones,
+which only flip the health flags. `/healthz` is `200` during the startup grace
+period and while ClearML is reachable and the last tick is younger than
+`health_stale_seconds`. `/metrics` renders the Prometheus text format with
+escaped label values. Nothing is scraped from ClearML: every number comes from
+what the tick already fetched.
+
+`webhooks.py` forwards what one tick produced. A `WebhookAlerter` keeps one
+timestamp per `(event, subject)`, builds the payload for the configured format,
+and posts it with `urllib`. It never raises into the reconcile loop: a failed
+delivery is a warning whose message has passed through `redact`. The webhook
+URL is registered as a secret and every log line shows only its origin.
+
+The keepalive now classifies a disconnect by the error text. The first
+transient failure of a session is a warning, further ones are debug, and a
+recovered session is an info line.

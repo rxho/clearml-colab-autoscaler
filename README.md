@@ -105,7 +105,7 @@ set; enabled accounts may never share a session store or a credentials file.
 
 ## Requirements
 
-- Python 3.12+
+- Python 3.10-3.13
 - [`uv`](https://docs.astral.sh/uv/)
 - `colab` on `PATH` for a real deployment (`uv tool install google-colab-cli`)
 - Application Default Credentials for `colab --auth=adc`
@@ -142,6 +142,28 @@ uv run clearml-colab-autoscaler --config /path/to/colab-autoscaler.yaml
 ```
 
 `--dry-run` queries ClearML and `colab sessions`, then logs `WOULD_SPIN_UP`, `WOULD_SPIN_DOWN`, `WOULD_PREEMPT`, or `WAIT_FREE_WORKER`. It does not create or stop VMs and does not preempt tasks.
+
+## Health, metrics, and alerts
+
+Set `metrics_port` to serve two endpoints from the standard library, with no
+extra dependency:
+
+| Endpoint | Content |
+| --- | --- |
+| `/healthz` | `200` while ClearML is reachable and the last tick is younger than `health_stale_seconds`, otherwise `503` |
+| `/metrics` | Prometheus text: queue backlog, sessions per account and tier, compute-unit balance and burn rate, spin-up and orphan-recovery counters |
+
+Both are unauthenticated. Bind to a private interface with `metrics_bind` or
+keep the port off the public network. The Docker image's `HEALTHCHECK` calls
+`/healthz` when `COLAB_SCALER_METRICS_PORT` is set.
+
+To forward alerts to a chat webhook, set `webhook_url` and `webhook_format`
+(`generic`, `slack`, `discord`, or `feishu`). The pool monitor's three
+diagnostics, a balance below `min_cu_balance`, orphan recoveries, the recovery
+cap, and failed spin-ups are sent; the same event on the same subject is
+dropped for `webhook_cooldown_seconds`. The URL is treated as a secret and
+never appears in logs. Delivery is synchronous, so a slow webhook can hold a
+tick for up to `webhook_timeout_seconds`.
 
 `--once` runs a single tick and exits. `--poll-interval` overrides the config interval (default 15 seconds).
 
@@ -184,7 +206,7 @@ Pull that public image directly. Mount only the config, ADC credentials, Colab C
 docker compose run --rm colab-autoscaler --config /config/config.yaml --dry-run --once
 ```
 
-GitHub Actions publishes `latest` and `sha-<short>` on `main`, and semver tags for `v*` releases, to `ghcr.io/rxho/clearml-colab-autoscaler`.
+GitHub Actions tests every pull request on Python 3.10-3.13, builds the image without publishing, and publishes `latest` and `sha-<short>` on `main`, and semver tags for `v*` releases, to `ghcr.io/rxho/clearml-colab-autoscaler`.
 
 ## Development
 
@@ -192,6 +214,9 @@ GitHub Actions publishes `latest` and `sha-<short>` on `main`, and semver tags f
 CUDA_VISIBLE_DEVICES='' uv sync
 CUDA_VISIBLE_DEVICES='' uv run pytest -v
 CUDA_VISIBLE_DEVICES='' uv run ruff check src tests
+uv run ruff format --check src tests
+uv run mypy src
+CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85
 ```
 
 The unit tests mock `colab` and the ClearML API. They must not create or stop a live session.

@@ -1096,12 +1096,22 @@ def test_dockerfile_and_ci_workflow_are_publishable() -> None:
     assert "pull_request:" in workflow
     assert "workflow_dispatch:" in workflow
     assert "astral-sh/setup-uv@v5" in workflow
-    assert "CUDA_VISIBLE_DEVICES='' uv sync" in workflow
-    assert "uv run ruff check src tests" in workflow
-    assert "CUDA_VISIBLE_DEVICES='' uv run pytest -v" in workflow
-    assert "github.event_name != 'pull_request'" in workflow
+    # Every supported interpreter runs lint, format, type-check, and coverage.
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
+    assert "CUDA_VISIBLE_DEVICES='' uv sync --python" in workflow
+    assert "ruff check src tests" in workflow
+    assert "ruff format --check src tests" in workflow
+    assert "mypy src" in workflow
+    assert "CUDA_VISIBLE_DEVICES='' uv run --python ${{ matrix.python-version }} pytest -v" in workflow
+    assert "--cov=clearml_colab_autoscaler --cov-report=term-missing --cov-fail-under=85" in workflow
+    # A pull request builds one platform and never pushes or logs in.
+    assert "push: ${{ github.event_name != 'pull_request' }}" in workflow
+    assert "platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}" in workflow
+    assert "if: github.event_name != 'pull_request'" in workflow
     assert "packages: write" in workflow
-    assert "platforms: linux/amd64,linux/arm64" in workflow
+    # The Dockerfile's healthcheck uses the same endpoint the server exposes.
+    assert "HEALTHCHECK" in dockerfile
+    assert "colab-scaler-healthcheck" in dockerfile
     assert "ghcr.io/${{ github.repository }}" in workflow
     assert "type=sha,prefix=sha-,format=short" in workflow
     assert "docker/build-push-action@v6" in workflow

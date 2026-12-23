@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-23
+
+### Added
+
+- `/healthz` and Prometheus `/metrics` on the standard library's HTTP server,
+  no extra dependency. Set `metrics_port` to enable; `metrics_bind` (default
+  `0.0.0.0`) and `health_stale_seconds` (default 120) tune it. `/healthz`
+  returns 200 during startup and while ClearML is reachable and the last tick
+  is fresh, otherwise 503.
+- The Docker image runs a `HEALTHCHECK` against `/healthz`. It is skipped
+  unless `COLAB_SCALER_METRICS_PORT` is set.
+- Webhook alerts in `generic`, `slack`, `discord`, and `feishu` formats:
+  `webhook_url`, `webhook_format`, `webhook_cooldown_seconds` (default 1800),
+  and `webhook_timeout_seconds` (default 10). Forwarded events are the three
+  monitor diagnostics, `BALANCE_LOW`, orphan recoveries, the recovery cap, and
+  failed spin-ups, each deduplicated per event and subject.
+- Support for Python 3.10 through 3.13, a `py.typed` marker, and `mypy` and
+  `ruff format` checks in CI and the release workflow.
+
+### Changed
+
+- `scaler.py` is split into `state.py`, `recovery.py`, `upgrade.py`, and
+  `spinup.py`; `driver.py` into `bootstrap.py` and `orphan_watch.py`. The
+  former import paths keep working.
+- CI runs lint, format, type-check, and tests with an 85% coverage floor on
+  every supported Python version, and builds the image on pull requests.
+
+### Fixed
+
+- A transient keepalive disconnect is logged once as a warning; repeats are
+  debug and the recovery is an info line.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
@@ -156,7 +188,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ClearML `CloudDriver` plugin for Colab and a multi-priority Colab GPU pool
   autoscaler with keepalive, idle scale-down, and redaction of secrets.
 
-[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.5.1...v0.5.2

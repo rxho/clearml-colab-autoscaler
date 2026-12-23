@@ -5,7 +5,7 @@ short list of things you need to send a change.
 
 ## Development setup
 
-- Python 3.12+ and [`uv`](https://docs.astral.sh/uv/)
+- Python 3.10-3.13 and [`uv`](https://docs.astral.sh/uv/)
 - No GPU, Colab account, or ClearML server is needed to work on the code.
 
 ```bash
@@ -14,7 +14,9 @@ cd clearml-colab-autoscaler
 CUDA_VISIBLE_DEVICES='' uv sync
 
 CUDA_VISIBLE_DEVICES='' uv run ruff check src tests
-CUDA_VISIBLE_DEVICES='' uv run pytest -v
+uv run ruff format --check src tests
+uv run mypy src
+CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85
 ```
 
 `CUDA_VISIBLE_DEVICES=''` keeps ClearML from probing for a local GPU on import.
@@ -47,7 +49,8 @@ body explains why.
 ## Before you open a pull request
 
 - [ ] `CUDA_VISIBLE_DEVICES='' uv run ruff check src tests` is clean
-- [ ] `CUDA_VISIBLE_DEVICES='' uv run pytest -v` passes
+- [ ] `uv run ruff format --check src tests` reports no diff and `uv run mypy src` is clean
+- [ ] `CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85` passes
 - [ ] New behavior has a unit test; bug fixes have a regression test
 - [ ] `config.example.yaml` and the README describe any new setting
 - [ ] `CHANGELOG.md` has an entry under `Unreleased`
