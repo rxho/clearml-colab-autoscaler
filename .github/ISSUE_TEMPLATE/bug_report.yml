@@ -1,0 +1,71 @@
+name: Bug report
+description: Something does not behave as documented or expected
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to file a report. Please remove credentials,
+        tokens, and private addresses before pasting logs or config.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `clearml-colab-autoscaler --version`, or the image tag
+      placeholder: "0.7.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running it?
+      options:
+        - Docker image from GHCR
+        - uv / from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you saw, and what you expected instead
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure ...
+        2. Enqueue a task on ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration
+      description: The non-secret settings involved (queues, tier fallback, accounts without paths)
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Scaler output around the problem. Redact keys and tokens.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: google-colab-cli version (`colab version`), ClearML server version, host OS
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed every secret, token, and private address from this report
+          required: true
+        - label: I searched the existing issues
+          required: true
