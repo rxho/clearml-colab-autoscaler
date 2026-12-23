@@ -13,6 +13,7 @@ import sys
 import threading
 from typing import Any
 
+from . import __version__
 from .config import ConfigError, ScalerConfig, apply_clearml_env, load_config
 from .driver import ColabDriver
 from .redact import RedactFilter, RedactingFormatter, redact
@@ -21,11 +22,11 @@ from .scaler import ColabPoolScaler
 logger = logging.getLogger("clearml_colab_autoscaler")
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="clearml-colab-autoscaler",
-        description="ClearML Colab GPU pool autoscaler",
-    )
+SUBCOMMANDS = ("run", "auth", "init-queues", "doctor", "status")
+_GLOBAL_FLAGS = ("--help", "-h", "--version")
+
+
+def _add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--config", required=True, help="Path to the YAML config file")
     parser.add_argument(
         "--dry-run",
@@ -43,7 +44,90 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Seconds between ticks (default: config value, or 15)",
     )
-    return parser.parse_args(argv)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="clearml-colab-autoscaler",
+        description="ClearML Colab GPU pool autoscaler",
+        epilog=(
+            "Calling the scaler with only run flags, for example "
+            "`clearml-colab-autoscaler --config config.yaml`, is equivalent to "
+            "`clearml-colab-autoscaler run --config config.yaml`."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"clearml-colab-autoscaler {__version__}",
+    )
+    subparsers = parser.add_subparsers(
+        dest="command", metavar="{run,auth,init-queues,doctor,status}"
+    )
+    run = subparsers.add_parser(
+        "run",
+        help="Reconcile the pool until stopped (the default command)",
+        description="Reconcile ClearML demand with a capped pool of Colab sessions.",
+    )
+    _add_run_arguments(run)
+
+    from .auth import add_auth_parser
+    from .doctor import add_doctor_parser, add_status_parser
+
+    add_auth_parser(subparsers)
+
+    init = subparsers.add_parser(
+        "init-queues",
+        help="Create the ClearML queues the scaler watches",
+        description="Create any watched queue that is missing on ClearML.",
+    )
+    init.add_argument("--config", required=True, help="Path to the YAML config file")
+    init.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Log WOULD_CREATE for each missing queue without creating it",
+    )
+    add_doctor_parser(subparsers)
+    add_status_parser(subparsers)
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line, treating a flag-only invocation as ``run``."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not arguments or (arguments[0] not in SUBCOMMANDS and arguments[0] not in _GLOBAL_FLAGS):
+        # Legacy form: `clearml-colab-autoscaler --config ...` still works.
+        arguments.insert(0, "run")
+    return build_parser().parse_args(arguments)
+
+
+def init_queues_command(args: argparse.Namespace) -> int:
+    """Create every watched queue that ClearML does not have yet."""
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        logger.error("configuration error: %s", redact(str(exc)))
+        return 2
+    from .doctor import _queue_names, _target_queues
+
+    try:
+        api_client = make_api_client(config)
+        existing = set(_queue_names(api_client))
+        missing = [name for name in _target_queues(config) if name not in existing]
+        already_present = [name for name in _target_queues(config) if name in existing]
+        for name in missing:
+            if args.dry_run:
+                logger.info("WOULD_CREATE queue %s", name)
+                continue
+            api_client.queues.create(name=name)
+            logger.info("created queue %s", name)
+    except Exception as exc:
+        logger.error("init-queues failed: %s", redact(str(exc)))
+        return 1
+    verb = "would create" if args.dry_run else "created"
+    print(f"{verb}: {len(missing)}, already_present: {len(already_present)}")
+    return 0
 
 
 def configure_logging() -> None:
@@ -72,9 +156,7 @@ def build_scaler(
 ) -> ColabPoolScaler:
     driver = ColabDriver.from_scaler_config(config)
     api_client = make_api_client(config)
-    return ColabPoolScaler(
-        config, driver, api_client, dry_run=dry_run, async_spin_up=async_spin_up
-    )
+    return ColabPoolScaler(config, driver, api_client, dry_run=dry_run, async_spin_up=async_spin_up)
 
 
 def install_signal_handlers(stop_event: threading.Event) -> dict[int, Any]:
@@ -121,9 +203,24 @@ def run(
 
 
 def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.command == "auth":
+        from .auth import login_command
+
+        return login_command(args)
+    if args.command == "doctor":
+        from .doctor import doctor_command
+
+        return doctor_command(args)
+    if args.command == "status":
+        from .doctor import status_command
+
+        return status_command(args)
+    if args.command == "init-queues":
+        configure_logging()
+        return init_queues_command(args)
     configure_logging()
     try:
-        args = parse_args(argv)
         config = load_config(args.config)
     except ConfigError as exc:
         logger.error("configuration error: %s", redact(str(exc)))
