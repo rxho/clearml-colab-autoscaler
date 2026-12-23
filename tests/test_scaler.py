@@ -1081,7 +1081,7 @@ def test_dockerfile_and_ci_workflow_are_publishable() -> None:
     workflow = (ROOT / ".github" / "workflows" / "ci-docker.yml").read_text(encoding="utf-8")
     ignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
     assert "ghcr.io/astral-sh/uv:python3.12-bookworm-slim" in dockerfile
-    assert "uv tool install google-colab-cli" in dockerfile
+    assert 'uv tool install "google-colab-cli>=0.8.0,<0.9.0"' in dockerfile
     assert "uv sync --no-dev --no-editable" in dockerfile
     assert "COPY uv.lock" not in dockerfile
     assert 'ENTRYPOINT ["clearml-colab-autoscaler"]' in dockerfile
@@ -1628,8 +1628,10 @@ def test_recently_stopped_worker_tracking_expires_after_window(tmp_path: Path) -
         "stopped_at": clock.t - 91.0,
         "queues": ["colab-p0"],
     }
+    # The expired window is dropped. The one query is the throttled ghost
+    # sweep at the end of the tick, which only starts the grace clock.
     scaler.tick()
-    api.tasks.get_all.assert_not_called()
+    assert api.tasks.get_all.call_count == 1
     assert worker_id not in scaler.state.recently_stopped_workers
     assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
 
@@ -1639,7 +1641,9 @@ def test_recently_stopped_worker_tracking_expires_after_window(tmp_path: Path) -
         "queues": ["colab-p0"],
     }
     scaler.tick()
-    api.tasks.get_all.assert_called_once()
+    # One query for the fresh window, plus the throttled ghost sweep at the
+    # end of the tick (no stop happened, so nothing else queried).
+    assert api.tasks.get_all.call_count == 2
     assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
     api.tasks.enqueue.assert_called_once_with(task="orphan-task", queue_name="colab-p0")
     api.tasks.set_requirements.assert_not_called()
@@ -1648,7 +1652,8 @@ def test_recently_stopped_worker_tracking_expires_after_window(tmp_path: Path) -
     api.tasks.enqueue.reset_mock()
     clock.advance(120)
     scaler.tick()
-    api.tasks.get_all.assert_not_called()
+    # The recovered task is remembered, so later scans never touch it again.
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
     api.tasks.enqueue.assert_not_called()
     assert worker_id not in scaler.state.recently_stopped_workers
 
@@ -2351,3 +2356,221 @@ def test_multi_account_balance_guard_zero_floor_and_stale_account_ignored(tmp_pa
     kept, guard = scaler._apply_balance_guard("gpu-high-p1", ["G4", "L4"])
     assert guard is None and kept == ["G4", "L4"]
     assert set(scaler._known_account_balances()) == {"a", "b"}
+
+
+def _stranded_task(task_id: str, worker_id: str, clock: Clock, *, artifacts: int = 1) -> NS:
+    return NS(
+        id=task_id,
+        name="train",
+        status="in_progress",
+        last_worker=worker_id,
+        last_iteration=7,
+        execution=NS(
+            queue="colab-p2",
+            artifacts=[NS(key=f"ckpt-{index}") for index in range(artifacts)],
+        ),
+        script=NS(requirements=NS(org_pip="torch==2.0", pip="")),
+        started=_aware(clock, 30),
+    )
+
+
+def _stopped(scaler: ColabPoolScaler, clock: Clock, session: str, worker_id: str) -> None:
+    scaler.state.recently_stopped_workers[worker_id] = {
+        "session_name": session,
+        "stopped_at": clock.t,
+        "queues": ["colab-p2"],
+    }
+
+
+def test_recovery_waits_for_dying_worker_to_leave_clearml(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-dying1"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    dying = _worker(clock, worker_id=worker_id, queues=[NS(name="colab-p2")])
+
+    def build(path: Path, workers: list[NS]) -> tuple[ColabPoolScaler, MagicMock]:
+        scaler, _cli, api = make_scaler(
+            path, clock, sessions=[], workers=workers, enable_monitor=False
+        )
+        api.tasks.get_all.side_effect = lambda **kwargs: NS(
+            tasks=[_stranded_task("task-1", worker_id, clock)]
+        )
+        api.tasks.clone.return_value = NS(id="clone-1")
+        _stopped(scaler, clock, session, worker_id)
+        return scaler, api
+
+    # The VM is gone from `colab sessions` but ClearML still lists its agent:
+    # re-enqueueing now would let that agent grab the clone before it dies.
+    scaler, api = build(tmp_path, [dying])
+    scaler.tick()
+    assert "ORPHAN_RECOVERY_DEFERRED" in _kinds(scaler)
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
+    api.tasks.stop.assert_not_called()
+    api.tasks.clone.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+
+    # Once the agent disappears from ClearML the task is recovered at once.
+    api.workers.get_all.return_value = []
+    clock.advance(1)
+    scaler.tick()
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    api.tasks.enqueue.assert_called_once_with(task="clone-1", queue_name="colab-p2")
+
+    # An agent that lingers past the defer limit must not stall recovery.
+    scaler, api = build(tmp_path / "linger", [dying])
+    scaler.tick()
+    assert "ORPHAN_RECOVERY_DEFERRED" in _kinds(scaler)
+    clock.advance(59)
+    scaler.tick()
+    api.tasks.clone.assert_not_called()
+    clock.advance(2)
+    scaler.tick()
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    assert api.tasks.clone.call_count == 1
+
+
+def test_clone_grabbed_by_dying_worker_is_recovered_as_second_attempt(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-dying2"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    scaler, _cli, api = make_scaler(tmp_path, clock, sessions=[], workers=[], enable_monitor=False)
+    # The parent (attempt 1) was recovered once and produced the clone as
+    # attempt 2; the dying agent then dequeued that clone. Only the stopped
+    # parent is blocked from recovery, so the child is still recovered.
+    scaler.state.recovered_orphans["parent"] = {
+        "new_task_id": "child",
+        "recovered_at": clock.t - 2,
+        "root_task_id": "parent",
+        "attempt": 2,
+    }
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(
+        tasks=[_stranded_task("child", worker_id, clock, artifacts=0)]
+    )
+    api.tasks.clone.return_value = NS(id="clone-2")
+    _stopped(scaler, clock, session, worker_id)
+    scaler.tick()
+
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    api.tasks.clone.assert_called_once_with(task="child", new_task_parent="child")
+    assert scaler.state.recovered_orphans["child"] == {
+        "new_task_id": "clone-2",
+        "recovered_at": clock.t,
+        "root_task_id": "parent",
+        "attempt": 3,
+    }
+    assert scaler.state.recovered_orphans["parent"]["attempt"] == 2
+
+
+def test_recovery_lineage_cap_stops_the_loop(tmp_path: Path) -> None:
+    clock = Clock()
+    session = "cml-colab-l4-cap1"
+    worker_id = f"cml-colab:gpu:L4:{session}"
+    scaler, _cli, api = make_scaler(tmp_path, clock, sessions=[], workers=[], enable_monitor=False)
+    scaler.state.recovered_orphans["child-2"] = {
+        "new_task_id": "child-3",
+        "recovered_at": clock.t - 3,
+        "root_task_id": "root",
+        "attempt": 3,
+    }
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(
+        tasks=[_stranded_task("child-3", worker_id, clock)]
+    )
+    _stopped(scaler, clock, session, worker_id)
+    scaler.tick()
+
+    assert "ORPHAN_RECOVERY_CAP_REACHED" in _kinds(scaler)
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
+    api.tasks.clone.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+    assert scaler.state.recovered_orphans["child-3"]["capped"] is True
+    # The cap is reported once; later ticks leave the task alone.
+    clock.advance(1)
+    assert scaler.tick() == []
+
+
+def test_ghost_worker_task_recovered_after_grace(tmp_path: Path) -> None:
+    clock = Clock()
+    ghost_session = "cml-colab-l4-ghost1"
+    ghost_worker = f"cml-colab:gpu:L4:{ghost_session}"
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[],
+        workers=[],
+        queues=[_queue("colab-p2")],
+        enable_monitor=False,
+    )
+    assert scaler.state.recently_stopped_workers == {}
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(
+        tasks=[_stranded_task("ghost-task", ghost_worker, clock)]
+    )
+    api.tasks.clone.return_value = NS(id="clone-ghost")
+
+    scaler.tick()
+    assert scaler.state.ghost_tasks == {"ghost-task": clock.t}
+    api.tasks.clone.assert_not_called()
+
+    clock.advance(31)
+    scaler.tick()
+    assert scaler.state.ghost_tasks == {"ghost-task": clock.t - 31}
+    api.tasks.clone.assert_not_called()
+
+    clock.advance(89)  # 120s since first seen: past the grace
+    scaler.tick()
+    assert "RECOVER_ORPHAN_TASK" in _kinds(scaler)
+    api.tasks.clone.assert_called_once_with(task="ghost-task", new_task_parent="ghost-task")
+    api.tasks.enqueue.assert_called_once_with(task="clone-ghost", queue_name="colab-p2")
+    assert scaler.state.ghost_tasks == {}
+    # A lineage root is attempt 1; the clone it produced is attempt 2.
+    assert scaler.state.recovered_orphans["ghost-task"]["attempt"] == 2
+    # A task that stops being a ghost is forgotten on the next scan.
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(tasks=[])
+    clock.advance(31)
+    scaler.state.ghost_tasks["other"] = clock.t
+    scaler.tick()
+    assert scaler.state.ghost_tasks == {}
+
+
+def test_ghost_sweep_never_touches_external_or_live_workers(tmp_path: Path) -> None:
+    clock = Clock()
+    live_session = "cml-colab-l4-live1"
+    live_worker = f"cml-colab:gpu:L4:{live_session}"
+    busy = _worker(clock, worker_id=live_worker, task=NS(id="live-task"))
+    scaler, _cli, api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(live_session, "L4")],
+        workers=[busy],
+        enable_monitor=False,
+    )
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(
+        tasks=[
+            _stranded_task("ext-task", "external-gpu-1:gpu0", clock),
+            _stranded_task("live-task", live_worker, clock),
+        ]
+    )
+    for step in (0, 121, 400):
+        clock.advance(step or 1)
+        scaler.tick()
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
+    assert scaler.state.ghost_tasks == {}
+    api.tasks.stop.assert_not_called()
+    api.tasks.clone.assert_not_called()
+    api.tasks.enqueue.assert_not_called()
+
+
+def test_ghost_worker_sweep_can_be_disabled(tmp_path: Path) -> None:
+    clock = Clock()
+    ghost_worker = "cml-colab:gpu:L4:cml-colab-l4-ghost2"
+    scaler, _cli, api = make_scaler(
+        tmp_path, clock, sessions=[], workers=[], enable_monitor=False, ghost_worker_grace_seconds=0
+    )
+    api.tasks.get_all.side_effect = lambda **kwargs: NS(
+        tasks=[_stranded_task("ghost-task", ghost_worker, clock)]
+    )
+    clock.advance(500)
+    scaler.tick()
+    api.tasks.get_all.assert_not_called()
+    assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)

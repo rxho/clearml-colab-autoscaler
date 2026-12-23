@@ -31,6 +31,10 @@ logger = logging.getLogger("clearml_colab_autoscaler.scaler")
 PREEMPT_REASON = "Preempted by higher-priority queue"
 _HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 _STOP_RACE_WINDOW_SECONDS = 90.0
+# A dying agent inside a terminating VM can poll the queue one last time. Never
+# hand it a freshly re-enqueued task before this much of the race window passed.
+_DYING_WORKER_DEFER_SECONDS = 60.0
+_GHOST_SCAN_INTERVAL_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,7 @@ class ScalerState:
         self.recently_stopped_workers: dict[str, dict[str, Any]] = {}
         self.recovered_orphans: dict[str, dict[str, Any]] = {}
         self.account_usage: dict[str, dict[str, Any]] = {}
+        self.ghost_tasks: dict[str, float] = {}
 
     def load(self) -> None:
         if not self.path.exists():
@@ -126,13 +131,17 @@ class ScalerState:
         telemetry = raw.get("telemetry")
         self.telemetry = dict(telemetry) if isinstance(telemetry, dict) else {}
         stopped = raw.get("recently_stopped_workers")
-        self.recently_stopped_workers = (
-            dict(stopped) if isinstance(stopped, dict) else {}
-        )
+        self.recently_stopped_workers = dict(stopped) if isinstance(stopped, dict) else {}
         recovered = raw.get("recovered_orphans")
         self.recovered_orphans = dict(recovered) if isinstance(recovered, dict) else {}
         account_usage = raw.get("account_usage")
         self.account_usage = dict(account_usage) if isinstance(account_usage, dict) else {}
+        ghost_tasks = raw.get("ghost_tasks")
+        self.ghost_tasks = (
+            {str(key): float(value) for key, value in ghost_tasks.items()}
+            if isinstance(ghost_tasks, dict)
+            else {}
+        )
 
     def save(self) -> None:
         payload = {
@@ -153,6 +162,7 @@ class ScalerState:
             "recently_stopped_workers": self.recently_stopped_workers,
             "recovered_orphans": self.recovered_orphans,
             "account_usage": self.account_usage,
+            "ghost_tasks": self.ghost_tasks,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
@@ -186,6 +196,8 @@ class ColabPoolScaler:
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, _InflightSpinUp] = {}
         self._completed_spin_ups: list[_SpinUpResult] = []
+        self._last_ghost_scan = float("-inf")
+        self._orphan_query_this_tick = False
         self.logger = logger
         self.state = ScalerState(config.state_path)
         self.state.load()
@@ -379,7 +391,8 @@ class ColabPoolScaler:
         queues = self._load_queues()
         planned_down: set[str] = set()
 
-        actions.extend(self._recover_stopped_worker_tasks(queues, now, sessions))
+        self._orphan_query_this_tick = False
+        actions.extend(self._recover_stopped_worker_tasks(queues, now, sessions, managed))
         actions.extend(self._recover_orphans(sessions, managed, queues, now, planned_down))
         actions.extend(self._forget_missing(sessions, queues=queues))
         actions.extend(
@@ -399,6 +412,14 @@ class ColabPoolScaler:
                 planned_down,
             )
         )
+        if (
+            not self.dry_run
+            and self.config.ghost_worker_grace_seconds > 0
+            and not self._orphan_query_this_tick
+        ):
+            actions.extend(
+                self._recover_stopped_worker_tasks(queues, now, sessions, managed, sweep=True)
+            )
         if self.config.enable_monitor and not self.dry_run and self._monitor_due(self._clock()):
             monitor_now = self._clock()
             self.state.last_monitor_at = monitor_now
@@ -1039,8 +1060,21 @@ class ColabPoolScaler:
         queues: dict[str, Any],
         now: float,
         sessions: list[ColabSession] | None = None,
+        managed: list[Any] | None = None,
+        *,
+        sweep: bool = False,
     ) -> list[ScalerAction]:
-        """Requeue tasks a just-stopped worker dequeued during the shutdown race."""
+        """Requeue tasks stranded by a lost worker.
+
+        ``sweep`` enables the ghost-worker scan. Callers run it at the end of a
+        tick only; a recovery query already made after stopping a worker in the
+        same tick covers the race, and its result is never reused across a stop.
+
+        Two paths share one recovery routine: tasks dequeued by a worker that
+        was just stopped (the shutdown race), and tasks bound to a managed
+        worker whose Colab session is gone while ClearML no longer lists it
+        (a ghost left by a restart or an eviction outside the race window).
+        """
         stopped = self.state.recently_stopped_workers
         for worker_id in list(stopped):
             entry = stopped[worker_id]
@@ -1052,13 +1086,24 @@ class ColabPoolScaler:
             if now - recovered_at > 24 * 3600:
                 self.state.recovered_orphans.pop(task_id, None)
         live_sessions = {session.name for session in (sessions or ())}
+        online_managed = {str(_get(worker, "id") or "") for worker in (managed or [])}
         eligible_stopped = {
             worker_id: entry
             for worker_id, entry in stopped.items()
             if str(entry.get("session_name") or "") not in live_sessions
         }
-        if not eligible_stopped:
+        ghost_grace = float(self.config.ghost_worker_grace_seconds)
+        can_sweep_ghosts = sweep and sessions is not None and managed is not None
+        if can_sweep_ghosts:
+            can_sweep_ghosts = ghost_grace > 0
+        if not eligible_stopped and not can_sweep_ghosts:
+            # Grace clocks belong to the sweep; a race-window call keeps them.
             return []
+        if not eligible_stopped and now - self._last_ghost_scan < _GHOST_SCAN_INTERVAL_SECONDS:
+            # Nothing is racing; the ghost sweep does not need every tick.
+            return []
+        if not eligible_stopped:
+            self._last_ghost_scan = now
         try:
             response = self.api_client.tasks.get_all(
                 status=["in_progress"],
@@ -1076,96 +1121,209 @@ class ColabPoolScaler:
         except Exception as exc:
             self.logger.warning("orphan recovery query failed: %s", redact(str(exc)))
             return []
+        self._orphan_query_this_tick = True
         migrated = set(self.state.migrations)
         for record in self.state.migrations.values():
             migrated.add(str(record.get("old_task_id") or ""))
             migrated.add(str(record.get("new_task_id") or ""))
         actions: list[ScalerAction] = []
+        ghosts: dict[str, float] = {}
+        prefix = f"{self.config.workers_prefix}:"
         for task in _unwrap_list(response, "tasks"):
             task_id = str(_get(task, "id") or "")
             last_worker = str(_get(task, "last_worker") or "")
+            if not task_id or task_id in migrated or task_id in self.state.recovered_orphans:
+                continue
             record = eligible_stopped.get(last_worker)
-            if (
-                not task_id
-                or record is None
-                or task_id in migrated
-                or task_id in self.state.recovered_orphans
+            if record is not None:
+                # The Colab session is gone but ClearML may still list the
+                # agent for a few seconds while the VM dies. Re-enqueue now and
+                # that agent can dequeue the fresh task before it exits.
+                if last_worker in online_managed and (
+                    now - float(record.get("stopped_at") or now) < _DYING_WORKER_DEFER_SECONDS
+                ):
+                    detail = (
+                        f"task {task_id} on worker {last_worker}; recovery deferred, "
+                        "worker still online in ClearML"
+                    )
+                    self.logger.info("%s", detail)
+                    actions.append(
+                        ScalerAction(
+                            "ORPHAN_RECOVERY_DEFERRED",
+                            session_name=str(record.get("session_name") or ""),
+                            task_id=task_id,
+                            detail=detail,
+                        )
+                    )
+                    continue
+                record = dict(record)
+            elif (
+                sessions is not None
+                and can_sweep_ghosts
+                and last_worker.startswith(prefix)
+                and last_worker.rsplit(":", 1)[-1] not in live_sessions
+                and last_worker not in online_managed
             ):
+                first_seen = self.state.ghost_tasks.setdefault(task_id, now)
+                if now - first_seen < ghost_grace:
+                    ghosts[task_id] = first_seen
+                    continue
+                session_name = last_worker.rsplit(":", 1)[-1]
+                record = dict(self.state.sessions.get(session_name) or {})
+                record.setdefault("session_name", session_name)
+                record.setdefault("queues", list(self.config.queues))
+                ghosts[task_id] = first_seen
+            else:
                 continue
-            try:
-                target_queue = self._orphan_target_queue(task, record, queues)
-                org_pip = _org_pip_requirements(task)
-                artifact_names = _artifact_keys(_get(_get(task, "execution"), "artifacts"))
-                raw_iter = _get(task, "last_iteration")
-                last_iter = (
-                    int(raw_iter)
-                    if isinstance(raw_iter, (int, float)) and not isinstance(raw_iter, bool)
-                    else 0
-                )
-                mode = self.config.orphan_recovery_mode
-                if mode == "always_clone":
-                    use_clone = True
-                elif mode == "reset":
-                    use_clone = False
-                else:  # clone_if_progress
-                    use_clone = bool(artifact_names) or last_iter > 0
-                if use_clone:
-                    # Mid-run eviction: an in-place reset would wipe the task's
-                    # artifacts and iteration counter. Clone instead; the parent
-                    # task and its Fileserver checkpoints stay untouched.
-                    self.api_client.tasks.stop(
-                        task=task_id,
-                        force=True,
-                        status_reason="Recovered from worker loss; cloned to preserve artifacts",
-                    )
-                    cloned = self.api_client.tasks.clone(task=task_id, new_task_parent=task_id)
-                    new_task_id = _clone_task_id(cloned)
-                    if org_pip:
-                        self._restore_org_pip(new_task_id, task)
-                    self.api_client.tasks.enqueue(task=new_task_id, queue_name=target_queue)
-                    self.state.recovered_orphans[task_id] = {
-                        "new_task_id": new_task_id,
-                        "recovered_at": now,
-                    }
-                    detail = (
-                        f"task {task_id} had {len(artifact_names)} artifact(s) and iteration "
-                        f"{last_iter} on lost worker {last_worker}; stopped parent and "
-                        f"cloned to {new_task_id} in {target_queue}"
-                    )
-                    action_task_id = new_task_id
-                else:
-                    self.api_client.tasks.stop(
-                        task=task_id,
-                        force=True,
-                        status_reason="Recovered from worker shutdown race",
-                    )
-                    self.api_client.tasks.reset(task=task_id, force=True, clear_all=False)
-                    if org_pip:
-                        self._restore_org_pip(task_id, task)
-                    self.api_client.tasks.enqueue(task=task_id, queue_name=target_queue)
-                    detail = (
-                        f"task {task_id} was dequeued by stopped worker {last_worker}; "
-                        f"requeued to {target_queue}"
-                    )
-                    action_task_id = task_id
-            except Exception as exc:
-                self.logger.warning(
-                    "orphan recovery of %s failed: %s",
-                    task_id,
-                    redact(str(exc)),
-                )
-                continue
-            self.logger.warning("%s", detail)
-            actions.append(
-                ScalerAction(
-                    "RECOVER_ORPHAN_TASK",
-                    session_name=str(record.get("session_name") or ""),
-                    task_id=action_task_id,
-                    queue=target_queue,
-                    detail=detail,
-                )
-            )
+            action = self._recover_orphan_task(task, task_id, last_worker, record, queues, now)
+            if action is not None:
+                actions.append(action)
+                ghosts.pop(task_id, None)
+        if can_sweep_ghosts:
+            self.state.ghost_tasks = ghosts
         return actions
+
+    def _lineage_attempt(self, task_id: str) -> tuple[int, str]:
+        """(attempt number of this task, root task of its lineage).
+
+        A clone inherits its lineage from the parent record that names it as
+        ``new_task_id``; an unknown task starts a lineage of its own.
+        """
+        recovered = self.state.recovered_orphans
+        entry = recovered.get(task_id)
+        if entry is None:
+            entry = next(
+                (
+                    candidate
+                    for candidate in recovered.values()
+                    if candidate.get("new_task_id") == task_id
+                ),
+                None,
+            )
+        if entry is None:
+            return 1, task_id
+        return int(entry.get("attempt") or 1), str(entry.get("root_task_id") or task_id)
+
+    def _recover_orphan_task(
+        self,
+        task: Any,
+        task_id: str,
+        last_worker: str,
+        record: dict[str, Any],
+        queues: dict[str, Any],
+        now: float,
+    ) -> ScalerAction | None:
+        """Stop, clone or reset, and re-enqueue one stranded task."""
+        try:
+            attempt, root_task_id = self._lineage_attempt(task_id)
+            if attempt >= int(self.config.max_orphan_recoveries):
+                self.logger.warning(
+                    "ORPHAN_RECOVERY_CAP_REACHED task %s (lineage root %s) hit "
+                    "max_orphan_recoveries %s; leaving it in_progress on %s",
+                    task_id,
+                    root_task_id,
+                    self.config.max_orphan_recoveries,
+                    last_worker,
+                )
+                # Recorded so the cap is evaluated once, not on every tick.
+                self.state.recovered_orphans[task_id] = {
+                    "new_task_id": "",
+                    "recovered_at": now,
+                    "root_task_id": root_task_id,
+                    "attempt": attempt,
+                    "capped": True,
+                }
+                return ScalerAction(
+                    "ORPHAN_RECOVERY_CAP_REACHED",
+                    session_name=str(record.get("session_name") or ""),
+                    task_id=task_id,
+                    detail=(
+                        f"task {task_id} reached max_orphan_recoveries "
+                        f"{self.config.max_orphan_recoveries}; not recovered again"
+                    ),
+                )
+            target_queue = self._orphan_target_queue(task, record, queues)
+            org_pip = _org_pip_requirements(task)
+            artifact_names = _artifact_keys(_get(_get(task, "execution"), "artifacts"))
+            raw_iter = _get(task, "last_iteration")
+            last_iter = (
+                int(raw_iter)
+                if isinstance(raw_iter, (int, float)) and not isinstance(raw_iter, bool)
+                else 0
+            )
+            mode = self.config.orphan_recovery_mode
+            if mode == "always_clone":
+                use_clone = True
+            elif mode == "reset":
+                use_clone = False
+            else:  # clone_if_progress
+                use_clone = bool(artifact_names) or last_iter > 0
+            lineage = {
+                "root_task_id": root_task_id,
+                "attempt": attempt + 1,
+            }
+            if use_clone:
+                # Mid-run eviction: an in-place reset would wipe the task's
+                # artifacts and iteration counter. Clone instead; the parent
+                # task and its Fileserver checkpoints stay untouched.
+                self.api_client.tasks.stop(
+                    task=task_id,
+                    force=True,
+                    status_reason="Recovered from worker loss; cloned to preserve artifacts",
+                )
+                cloned = self.api_client.tasks.clone(task=task_id, new_task_parent=task_id)
+                new_task_id = _clone_task_id(cloned)
+                if org_pip:
+                    self._restore_org_pip(new_task_id, task)
+                self.api_client.tasks.enqueue(task=new_task_id, queue_name=target_queue)
+                self.state.recovered_orphans[task_id] = {
+                    "new_task_id": new_task_id,
+                    "recovered_at": now,
+                    **lineage,
+                }
+                detail = (
+                    f"task {task_id} had {len(artifact_names)} artifact(s) and iteration "
+                    f"{last_iter} on lost worker {last_worker}; stopped parent and "
+                    f"cloned to {new_task_id} in {target_queue}"
+                )
+                action_task_id = new_task_id
+            else:
+                self.api_client.tasks.stop(
+                    task=task_id,
+                    force=True,
+                    status_reason="Recovered from worker shutdown race",
+                )
+                self.api_client.tasks.reset(task=task_id, force=True, clear_all=False)
+                if org_pip:
+                    self._restore_org_pip(task_id, task)
+                self.api_client.tasks.enqueue(task=task_id, queue_name=target_queue)
+                # Reset in place reuses the task id: keep the record so the
+                # task is neither recovered twice nor recovered beyond the cap.
+                self.state.recovered_orphans[task_id] = {
+                    "new_task_id": task_id,
+                    "recovered_at": now,
+                    **lineage,
+                }
+                detail = (
+                    f"task {task_id} was dequeued by stopped worker {last_worker}; "
+                    f"requeued to {target_queue}"
+                )
+                action_task_id = task_id
+        except Exception as exc:
+            self.logger.warning(
+                "orphan recovery of %s failed: %s",
+                task_id,
+                redact(str(exc)),
+            )
+            return None
+        self.logger.warning("%s", detail)
+        return ScalerAction(
+            "RECOVER_ORPHAN_TASK",
+            session_name=str(record.get("session_name") or ""),
+            task_id=action_task_id,
+            queue=target_queue,
+            detail=detail,
+        )
 
     def _orphan_target_queue(
         self,
@@ -1179,8 +1337,7 @@ class ColabPoolScaler:
             if name in queues:
                 return name
             by_id = {
-                str(_get(queue, "id") or ""): queue_name
-                for queue_name, queue in queues.items()
+                str(_get(queue, "id") or ""): queue_name for queue_name, queue in queues.items()
             }
             mapped = by_id.get(name)
             if mapped:

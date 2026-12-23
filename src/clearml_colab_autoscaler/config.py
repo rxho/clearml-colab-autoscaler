@@ -105,6 +105,8 @@ _FIELD_NAMES = {
     "async_spin_up",
     "create_request_timeout_seconds",
     "orphan_cleanup_delay_seconds",
+    "ghost_worker_grace_seconds",
+    "max_orphan_recoveries",
     "monitor_forward_logs",
     "enable_data_prefetch",
     "data_cache_root",
@@ -208,6 +210,8 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "async_spin_up": "async_spin_up",
         "account_selection_policy": "account_selection_policy",
         "orphan_cleanup_delay_seconds": "orphan_cleanup_delay_seconds",
+        "ghost_worker_grace_seconds": "ghost_worker_grace_seconds",
+        "max_orphan_recoveries": "max_orphan_recoveries",
         "monitor_forward_logs": "monitor_forward_logs",
         "state_dir": "state_dir",
     },
@@ -348,6 +352,8 @@ class ScalerConfig:
     async_spin_up: bool = True
     account_selection_policy: str = "highest_balance"
     orphan_cleanup_delay_seconds: float = 60.0
+    ghost_worker_grace_seconds: float = 120.0
+    max_orphan_recoveries: int = 3
     monitor_forward_logs: bool = True
     upgrade_queue: str = "gpu-upgrade"
     upgrade_tag: str = "migratable"
@@ -537,6 +543,10 @@ class ScalerConfig:
             raise ConfigError("create_request_timeout_seconds must be > 0")
         if self.orphan_cleanup_delay_seconds < 0:
             raise ConfigError("orphan_cleanup_delay_seconds must be >= 0")
+        if self.ghost_worker_grace_seconds < 0:
+            raise ConfigError("ghost_worker_grace_seconds must be >= 0")
+        if self.max_orphan_recoveries < 1:
+            raise ConfigError("max_orphan_recoveries must be >= 1")
         self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
         if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
             raise ConfigError(

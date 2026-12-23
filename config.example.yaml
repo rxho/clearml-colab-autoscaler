@@ -72,6 +72,12 @@ scaler:
   account_selection_policy: highest_balance
   # Keep watching briefly for endpoints that arrive after a create timeout.
   orphan_cleanup_delay_seconds: 60
+  # Grace period before a task bound to a managed worker that vanished from
+  # both `colab sessions` and ClearML is recovered. 0 disables the sweep.
+  ghost_worker_grace_seconds: 120
+  # Maximum recoveries (clone or reset) along one task lineage before the
+  # scaler gives up and warns ORPHAN_RECOVERY_CAP_REACHED.
+  max_orphan_recoveries: 3
   # Forward redacted warnings and lifecycle events to the monitor task console.
   monitor_forward_logs: true
   # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.
