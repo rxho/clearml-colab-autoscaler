@@ -41,6 +41,8 @@ jobs:
 
   github-release:
     needs: [test, build]
+    # A manual run from a branch only tests and builds; a Release needs a tag.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
