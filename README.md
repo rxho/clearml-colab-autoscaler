@@ -1,228 +1,234 @@
 # clearml-colab-autoscaler
 
-v0.7.0: unit-tested and dry-run verified against ClearML Server 2.4+. Adds zero-friction command-line tools `auth login`, `init-queues`, `doctor`, and `status` while the classic flag-only invocation keeps working unchanged, and closes the ghost-worker recovery loop: a task re-enqueued after an eviction can no longer be grabbed by the dying agent, and recovery along one task lineage stops at a configurable cap. See [Architecture](docs/architecture.md) and the [Changelog](CHANGELOG.md).
+[![CI](https://github.com/rxho/clearml-colab-autoscaler/actions/workflows/ci-docker.yml/badge.svg)](https://github.com/rxho/clearml-colab-autoscaler/actions/workflows/ci-docker.yml)
+[![Release](https://img.shields.io/github/v/release/rxho/clearml-colab-autoscaler)](https://github.com/rxho/clearml-colab-autoscaler/releases)
+[![GHCR Image](https://img.shields.io/badge/ghcr.io-multi--arch-blue?logo=docker)](https://github.com/rxho/clearml-colab-autoscaler/pkgs/container/clearml-colab-autoscaler)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://github.com/rxho/clearml-colab-autoscaler/blob/main/pyproject.toml)
+[![Typing](https://img.shields.io/badge/typing-mypy%20%7C%20PEP%20561-brightgreen)](https://github.com/rxho/clearml-colab-autoscaler/blob/main/pyproject.toml)
+[![License](https://img.shields.io/github/license/rxho/clearml-colab-autoscaler)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-526CFE?logo=materialformkdocs&logoColor=white)](https://rxho.github.io/clearml-colab-autoscaler/)
 
-ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin and multi-priority Colab GPU pool autoscaler. It runs next to a self-hosted ClearML server or locally via `uv`, and allocates Colab runtimes with `google-colab-cli` (`colab --auth=adc`).
+**Turn Google Colab Pro+ GPUs & TPUs (across one or many accounts) into an automated, cost-aware ClearML compute pool — working seamlessly alongside your free/local GPUs.**
+
+`clearml-colab-autoscaler` is a ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin plus a sidecar that reconciles ClearML queue demand with a capped pool of Colab runtimes. It allocates through [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab --auth=adc`), lets your free local workers take tasks first, and never touches a Colab session it did not create.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph ClearML["ClearML Server"]
+        API["API server (LAN API)"]
+        WEB["Web server (public HTTPS proxy)"]
+        FILES["Files server (public HTTPS proxy)"]
+    end
+    subgraph Resident["Resident workers (zero cost)"]
+        LOCAL["Local GPU workstation"]
+        EXT["External L4 worker"]
+    end
+    subgraph Sidecar["clearml-colab-autoscaler sidecar"]
+        SCALER["Pool autoscaler"]
+        HZ["/healthz and /metrics"]
+        HOOK["Webhook alerts"]
+        KA["Rotating Jupyter keepalive"]
+    end
+    subgraph Colab["Multi-account Colab pool"]
+        HIGH["G4 / A100 / H100"]
+        MID["L4"]
+        LOW["T4"]
+        TPU["Native TPU v5e / v6e"]
+    end
+    CACHE["Queue-overlap dataset cache (R2 / S3)"]
+
+    TASKS["Queued tasks"] --> API
+    API <--> SCALER
+    SCALER --> KA
+    SCALER --> HZ
+    SCALER --> HOOK
+    KA --> Colab
+    API --> LOCAL
+    API --> EXT
+    API --> Colab
+    CACHE --> Resident
+    CACHE --> Colab
+    WEB -. "worker_web_server" .-> Colab
+    FILES -. "worker_files_server" .-> Colab
+```
 
 The scaler on the LAN talks to `http://apiserver:8008`. Colab VMs are on the public internet, so each bootstrapped VM receives `worker_api_server`, `worker_web_server`, and `worker_files_server` instead of those LAN names.
 
-## What it does
+## Why `clearml-colab-autoscaler`?
 
-- Implements `ColabDriver(CloudDriver)` (`kind == "Colab"`) with tier fallback `L4 → G4 → T4`.
-- Refuses to count a transient `colab sessions` failure as an empty fleet.
-- Skips `L4` when the **account-wide** L4 count, including unmanaged sessions such as `manual-*`, is at `max_account_l4`.
-- Never wraps `colab new` in a short timeout, and sets `COLAB_CLI_ASSIGN_RETRIES=0` so `503` / `TooManyAssignmentsError` returns immediately.
-- Stops a VM immediately if agent bootstrap fails after allocation.
-- Refuses `spin_down_worker` unless the session id starts with `session_prefix` (default `cml-colab-`). Sibling sessions are untouchable.
-- Keeps the Jupyter kernel awake with a rotating heartbeat. Detached `nohup` does not count as kernel activity.
-- Waits for an idle external worker (`free_worker_grace_seconds`, default 60) and at least `min_queue_wait_seconds` (default 15) before paying for a VM.
-- Scales idle managed workers down after `idle_timeout_minutes` (default 15). A tier listed in `tier_idle_timeout_minutes` with `0` stays warm until the age drain.
-- Matches supply to the queues a worker actually listens to. `queue_tier_fallback` limits which GPUs a queue may request, and `tier_queues` is chosen only after that GPU is assigned.
-- Optional GPU upgrade (`enable_gpu_upgrade`, default off) acquires the larger runtime first, then clones a `migratable` task. It never calls `tasks.reset` and never stops the source until the clone is running.
-- Drains workers at `max_worker_age_hours` (default 15) without killing a running task. The VM stops as soon as it is idle, and any task the worker dequeued during the shutdown race is stopped, reset, and requeued automatically.
-- Optional preemption requires `enable_preemption` and an explicit `preemptible` tag. Reset never deletes external artifacts or output models, and a blocked queue never preempts a worker from the other accelerator family.
-- Native multi-account pools (`colab.accounts`, optional): one scaler reconciles slots across every configured Google account, so there are no double spin-ups. Each account has its own ADC file (`credentials_file` -> `GOOGLE_APPLICATION_CREDENTIALS`) and an isolated `google-colab-cli` session store (`--config`). Allocation fails over to the next account on HTTP 412/503, per-account L4/TPU caps, account-tier cooldowns, or low CU balance, choosing accounts by `account_selection_policy` (`highest_balance`, `priority`, or `round_robin`). Create, bootstrap, keepalive, stop, and orphan cleanup are always routed to the owning account. Omitting `colab.accounts` keeps single-account behavior unchanged.
-- Ghost-worker recovery: a task bound to a managed worker that vanished from both `colab sessions` and ClearML is recovered after `ghost_worker_grace_seconds` (default 120). Recovery waits while the stopped worker is still listed online, so a terminating agent cannot dequeue the fresh task, and stops after `max_orphan_recoveries` (default 3) along one task lineage.
-- Redacted runtime log forwarding sends warnings, errors, and key lifecycle events to the persistent monitor task console; noisy per-tick messages and monitor self-logs are excluded.
-- Post-create orphan cleanup uses pre/post endpoint snapshots and unassigns only new same-tier `[?]` endpoints (or stops the exact newly named session), never siblings or other tiers.
-- Non-blocking per-lane spin-up (`async_spin_up`, default on) launches independent GPU and TPU lanes concurrently without blocking reconciliation. `--once` stays synchronous, and shutdown never kills an in-flight Colab allocation.
-- Native Colab TPU queues (`V5E1` / `V6E1`): TPU queues and GPU queues are validated to be strictly isolated, TPU runtimes provision with `colab new --tpu`, launch `clearml-agent --cpu-only` with `PJRT_DEVICE=TPU`, get `cml-colab:tpu:<TIER>:...` worker ids, are capped by `max_account_tpu`, and never take `--high-mem` or NVML-based alerts.
-- Orphan recovery with `orphan_recovery_mode` (default `clone_if_progress`): when a worker is stopped or suddenly evicted (`SESSION_GONE`) while its task is `in_progress`, the task is stopped and cloned with `org_pip` restored if it has artifacts or `last_iteration > 0`, so checkpoints on the Fileserver survive; bare dequeues are still reset-and-requeued. Recoveries are idempotent via `state.recovered_orphans`.
-- Optional dataset prefetch (`data_cache.enable_prefetch`, default off) hydrates datasets of upcoming queued tasks while the current job still runs, with parallel downloads and a hard disk-waterline guard. Resident machines list existing dataset locations in `data_cache.local_map` (or `CLEARML_DATA_LOCAL_MAP`): those are symlinked into place with zero downloads and are never evicted.
-- Datasets are declared once and hydrated in two calls (see the example below). Presigned query strings never reach logs or cache metadata, and refreshed presigned URLs for the same object hit the existing cache.
-- Redacts `proxy-token`, `colab-runtime-proxy-token`, `secret_key`, `CLEARML_API_SECRET_KEY`, and `git_pass` from logs and errors.
-- `SIGINT` / `SIGTERM` stop keepalive threads only. A container restart does not stop running Colab sessions.
+| Capability | Manual Colab notebooks | Official ClearML cloud autoscaler | `clearml-colab-autoscaler` |
+| --- | --- | --- | --- |
+| Multi-account Colab failover | Manual | No | **Yes**: `highest_balance`, `priority`, `round_robin` |
+| Native Colab TPU v5e / v6e isolation | Manual | No | **Yes**: `tpu-p0` / `tpu-p1` lanes, GPU and TPU families never share a queue |
+| Rotating Jupyter keepalive | Manual | No | **Yes**: rotating kernel heartbeat |
+| Lossless T4 to mid-tier live upgrade (no `tasks.reset`) | No | No | **Yes**: acquire first, clone, cut over |
+| Queue-overlap zero-dup dataset hydration | No | No | **Yes**: `clearml-colab-prefetch` |
+| Ghost-worker and artifact-preserving orphan recovery | No | No | **Yes**: clone with `org_pip`, capped per lineage |
+| Zero-`gcloud` `auth login` + `doctor` / `status` | n/a | n/a | **Yes**: built in |
+| ClearML monitor + Prometheus `/metrics` + webhooks | No | Partial | **Yes**: all three |
 
-Worker ids match ClearML's pattern:
+## Quickstart in 5 minutes
 
-```text
-{workers_prefix}:{resource_name}:{tier}:{session_name}
-cml-colab:gpu:L4:cml-colab-l4-a1b2c3
+### 1. Mint ADC credentials without `gcloud`
+
+```bash
+uv tool install "clearml-colab-autoscaler @ git+https://github.com/rxho/clearml-colab-autoscaler.git"
+clearml-colab-autoscaler auth login --out ./config/gcloud/primary.json
 ```
 
-## Datasets in two calls
+Repeat with a different `--out` for each Google account. The OAuth client is read from your `google-colab-cli` installation; nothing is embedded in this repo.
 
-Training code only needs two calls. Declare the datasets once when the task is
-created, then hydrate them at runtime:
+### 2. Copy and edit `config.example.yaml`
+
+```bash
+cp config.example.yaml ./config/config.yaml
+```
+
+```yaml
+clearml:
+  api_server: http://apiserver:8008        # LAN: what the scaler dials
+  files_server: http://fileserver:8081
+  worker_api_server: https://clearml-api.example.com     # Public: what Colab VMs dial
+  worker_web_server: https://clearml.example.com
+  worker_files_server: https://clearml-files.example.com
+  access_key: ""                            # fill in outside git
+  secret_key: ""
+colab:
+  accounts:
+    - name: primary
+      credentials_file: /etc/colab/primary.json
+scaler:
+  metrics_port: 9108
+```
+
+### 3. Create queues and run the pre-flight check
+
+```bash
+clearml-colab-autoscaler init-queues --config ./config/config.yaml
+clearml-colab-autoscaler doctor --config ./config/config.yaml
+```
+
+### 4. Start the sidecar and inspect
+
+```bash
+docker compose up -d colab-autoscaler
+clearml-colab-autoscaler status --config ./config/config.yaml
+```
+
+![CLI doctor and status](docs/assets/cli-quickstart.svg)
+
+![Pool Monitor Telemetry](docs/assets/monitor-dashboard.svg)
+
+## Key capabilities
+
+### Two-call dataset hydration
 
 ```python
 from clearml_colab_autoscaler import declare_datasets, ensure_datasets
 
-# Step 1 (task setup): publish a validated `datasets` config object.
-declare_datasets(task, {
-    "speech_corpus": {
-        "url": "https://storage.example.com/datasets/speech_corpus.tar.gz",
-        "sha256": "<digest>",          # optional; refreshed presigned URLs are fine
-        "size_gb": 6.5,                # optional early disk-guard estimate
-        "strip_components": 1,         # optional, tar/zip only
-    },
-})
-
-# Step 2 (training runtime): hydrate everything and get mount paths.
-mounts = ensure_datasets(task)         # reads the task's `datasets` config
-data_dir = mounts["speech_corpus"]     # e.g. /data/speech_corpus
+declare_datasets(task, {"corpus": {"url": "https://storage.example.com/corpus.tar.gz"}})  # task setup
+mounts = ensure_datasets(task)   # runtime: {"corpus": "/data/corpus"}
 ```
 
-`ensure_datasets` reuses `local_map` / `CLEARML_DATA_LOCAL_MAP` and
-`CLEARML_DATA_SEARCH_DIRS` copies with zero downloads, hits the managed cache
-on fingerprint match, and otherwise downloads in parallel under a hard
-disk-waterline guard (`CLEARML_DATA_MIN_FREE_GB` / `CLEARML_DATA_MIN_FREE_PCT`,
-defaults 5 GB / 5% in foreground mode). On a resident machine with tight disk,
-set the env vars the worker bootstrap already injects
-(`CLEARML_DATA_CACHE_ROOT`, `CLEARML_DATA_MOUNT_ROOT`) so every process shares
-one cache.
+Guide: [Datasets](https://rxho.github.io/clearml-colab-autoscaler/guides/datasets/).
 
-## Multiple Colab accounts
+### Three-line lossless GPU upgrade
 
-Create one ADC file per Google account and mount each read-only:
+```python
+from clearml_colab_autoscaler import MigrationHelper
 
-```bash
-CLOUDSDK_CONFIG=/tmp/gcloud-acct2 gcloud auth application-default login \
-  --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory
-# repeat per account with a distinct CLOUDSDK_CONFIG directory so accounts do
-# not overwrite each other; copy each application_default_credentials.json to
-# its mounted path.
+with MigrationHelper(task) as migration:            # registers the abort callback
+    checkpoint, generation = migration.load_parent_checkpoint()
+    migration.upload_checkpoint("ckpt/latest.pt")  # final upload releases the agent
 ```
+
+Guide: [GPU upgrade](https://rxho.github.io/clearml-colab-autoscaler/guides/gpu-upgrade/).
+
+### Multi-account pool
 
 ```yaml
 colab:
   accounts:
     - name: primary
-      credentials_file: /etc/colab/primary/adc.json
+      credentials_file: /etc/colab/primary.json
       max_l4: 2
     - name: secondary
-      credentials_file: /etc/colab/secondary/adc.json
-      max_l4: 1
+      credentials_file: /etc/colab/secondary.json
+      max_tpu: 1
 scaler:
-  account_selection_policy: highest_balance
+  account_selection_policy: highest_balance   # or priority, round_robin
+  min_cu_balance: 50
 ```
 
-Account names must match `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`. With more than one
-enabled account, each account that sets `credentials_file` gets its own session
-store under `state_dir/accounts/<name>/sessions.json` unless `config_path` is
-set; enabled accounts may never share a session store or a credentials file.
-`COLAB_SCALER_ACCOUNTS` accepts the same list as JSON.
+Guide: [Multi-account pool](https://rxho.github.io/clearml-colab-autoscaler/guides/multi-account/).
 
-## Requirements
-
-- Python 3.10-3.13
-- [`uv`](https://docs.astral.sh/uv/)
-- `colab` on `PATH` for a real deployment (`uv tool install google-colab-cli`)
-- Application Default Credentials for `colab --auth=adc`
-- A ClearML server and API credentials
-
-Tests do not call `colab` and do not need a GPU.
-
-## Install
-
-```bash
-uv sync
-```
-
-## Configure
-
-```bash
-cp config.example.yaml /path/to/colab-autoscaler.yaml
-# edit worker_* URLs and credentials outside the repository
-```
-
-Environment overrides:
-
-- `CLEARML_API_HOST`, `CLEARML_WEB_HOST`, `CLEARML_FILES_HOST`
-- `CLEARML_API_ACCESS_KEY`, `CLEARML_API_SECRET_KEY`, `CLEARML_AUTH_TOKEN`
-- `COLAB_SCALER_<FIELD>` for any config field, for example `COLAB_SCALER_MAX_WORKERS=4` or `COLAB_SCALER_QUEUES=colab-p0,colab-p1`
-
-`COLAB_SCALER_*` wins over the YAML file. Do not commit filled-in credentials.
-
-## Run
-
-```bash
-uv run clearml-colab-autoscaler --config /path/to/colab-autoscaler.yaml --dry-run --once
-uv run clearml-colab-autoscaler --config /path/to/colab-autoscaler.yaml
-```
-
-`--dry-run` queries ClearML and `colab sessions`, then logs `WOULD_SPIN_UP`, `WOULD_SPIN_DOWN`, `WOULD_PREEMPT`, or `WAIT_FREE_WORKER`. It does not create or stop VMs and does not preempt tasks.
-
-## Health, metrics, and alerts
-
-Set `metrics_port` to serve two endpoints from the standard library, with no
-extra dependency:
-
-| Endpoint | Content |
-| --- | --- |
-| `/healthz` | `200` while ClearML is reachable and the last tick is younger than `health_stale_seconds`, otherwise `503` |
-| `/metrics` | Prometheus text: queue backlog, sessions per account and tier, compute-unit balance and burn rate, spin-up and orphan-recovery counters |
-
-Both are unauthenticated. Bind to a private interface with `metrics_bind` or
-keep the port off the public network. The Docker image's `HEALTHCHECK` calls
-`/healthz` when `COLAB_SCALER_METRICS_PORT` is set.
-
-To forward alerts to a chat webhook, set `webhook_url` and `webhook_format`
-(`generic`, `slack`, `discord`, or `feishu`). The pool monitor's three
-diagnostics, a balance below `min_cu_balance`, orphan recoveries, the recovery
-cap, and failed spin-ups are sent; the same event on the same subject is
-dropped for `webhook_cooldown_seconds`. The URL is treated as a secret and
-never appears in logs. Delivery is synchronous, so a slow webhook can hold a
-tick for up to `webhook_timeout_seconds`.
-
-`--once` runs a single tick and exits. `--poll-interval` overrides the config interval (default 15 seconds).
-
-The flag-only form above is the `run` subcommand written short; both are equivalent. `--version` prints the version.
-
-## Command line
-
-| Command | What it does |
-| --- | --- |
-| `run` | Reconcile the pool until stopped (the default when only flags are given) |
-| `auth login --out <adc.json>` | Mint a Google ADC file for one Colab account with an OAuth2 PKCE flow, without `gcloud` |
-| `init-queues --config <file>` | Create the ClearML queues the scaler watches that do not exist yet |
-| `doctor --config <file>` | Pre-flight checks: config, `state_dir`, `colab`, ClearML API and queues, worker URLs, each account |
-| `status --config <file>` | Read-only view of accounts, sessions, workers, and queue backlog |
-
-```bash
-# One ADC file per Google account. Refuses to overwrite unless --force is given.
-uv run clearml-colab-autoscaler auth login --out /etc/colab/primary/adc.json
-
-uv run clearml-colab-autoscaler init-queues --config /path/to/colab-autoscaler.yaml --dry-run
-uv run clearml-colab-autoscaler doctor --config /path/to/colab-autoscaler.yaml
-uv run clearml-colab-autoscaler status --config /path/to/colab-autoscaler.yaml --json
-```
-
-`auth login` takes the OAuth client from the installed `google-colab-cli`; no client id or secret is embedded in this
-repository. It writes the file with mode `0600` and never prints tokens. `doctor` exits non-zero when any check
-fails and prints warnings for worker URLs that Colab VMs cannot reach.
-
-## Docker Compose
-
-`deploy/compose.colab-scaler.yaml` pulls the prebuilt image and does not mount the source tree or install dependencies at startup. Paste the service into the existing ClearML `compose.yaml` and reuse that stack's `backend` network. Add `depends_on: [apiserver]` if the scaler should wait for the API.
+### Native Colab TPU
 
 ```yaml
-image: ghcr.io/rxho/clearml-colab-autoscaler:latest
+scaler:
+  queues: [gpu-high-p0, gpu-low-p1, tpu-p0, tpu-p1]
+  queue_tier_fallback:
+    gpu-high-p0: [G4, A100, H100]
+    gpu-low-p1: [T4]
+    tpu-p0: [V5E1]
+    tpu-p1: [V5E1]        # or [V6E1]
 ```
 
-Pull that public image directly. Mount only the config, ADC credentials, Colab CLI state, and scaler state. Smoke-test a decision tick without creating or stopping a VM:
+Guide: [TPU](https://rxho.github.io/clearml-colab-autoscaler/guides/tpu/).
 
-```bash
-docker compose run --rm colab-autoscaler --config /config/config.yaml --dry-run --once
+### Observability
+
+```yaml
+scaler:
+  metrics_port: 9108
+  webhook_url: ""          # a credential; redacted from every log line
+  webhook_format: slack    # generic, slack, discord, feishu
 ```
 
-GitHub Actions tests every pull request on Python 3.10-3.13, builds the image without publishing, and publishes `latest` and `sha-<short>` on `main`, and semver tags for `v*` releases, to `ghcr.io/rxho/clearml-colab-autoscaler`.
+Guide: [Observability](https://rxho.github.io/clearml-colab-autoscaler/guides/observability/).
+
+## Documentation and examples
+
+| Document | Contents |
+| --- | --- |
+| [Docs home](https://rxho.github.io/clearml-colab-autoscaler/) | Overview, architecture, feature matrix |
+| [Quickstart](https://rxho.github.io/clearml-colab-autoscaler/getting-started/quickstart/) | Prerequisites, public worker URLs, Compose sidecar |
+| [Multi-account](https://rxho.github.io/clearml-colab-autoscaler/guides/multi-account/) | Account pools, selection policies, failover |
+| [TPU](https://rxho.github.io/clearml-colab-autoscaler/guides/tpu/) | `V5E1` / `V6E1` queues and TorchTPU field notes |
+| [GPU upgrade](https://rxho.github.io/clearml-colab-autoscaler/guides/gpu-upgrade/) | Acquire-first `MigrationHelper` upgrade |
+| [Datasets](https://rxho.github.io/clearml-colab-autoscaler/guides/datasets/) | `declare_datasets` + `ensure_datasets` |
+| [Observability](https://rxho.github.io/clearml-colab-autoscaler/guides/observability/) | Monitor, `/metrics`, webhooks |
+| [Configuration reference](https://rxho.github.io/clearml-colab-autoscaler/reference/configuration/) | Every YAML field and env override |
+| [CLI reference](https://rxho.github.io/clearml-colab-autoscaler/reference/cli/) | `clearml-colab-autoscaler` and `clearml-colab-prefetch` |
+| [Troubleshooting](https://rxho.github.io/clearml-colab-autoscaler/reference/troubleshooting/) | 412, 503, TPU timeouts, ghost workers |
+| [Architecture](docs/architecture.md) | Module layout and design notes |
+
+| Example | Shows |
+| --- | --- |
+| [`examples/quickstart_gpu`](examples/quickstart_gpu/) | `submit.py` + `train.py` with datasets, migration, checkpoints |
+| [`examples/tpu_v5e_torch`](examples/tpu_v5e_torch/) | In-process native TorchTPU training on `tpu-p1` |
+| [`examples/cloud_driver_plugin`](examples/cloud_driver_plugin/) | `ColabDriver.from_scaler_config(...)` inside ClearML |
+| [`examples/docker-compose-stack`](examples/docker-compose-stack/) | Sidecar, Prometheus, multi-account config, Cloudflare Tunnel |
 
 ## Development
 
 ```bash
-CUDA_VISIBLE_DEVICES='' uv sync
-CUDA_VISIBLE_DEVICES='' uv run pytest -v
-CUDA_VISIBLE_DEVICES='' uv run ruff check src tests
-uv run ruff format --check src tests
+CUDA_VISIBLE_DEVICES='' uv sync --group docs
+CUDA_VISIBLE_DEVICES='' uv run ruff check src tests examples
+uv run ruff format --check src tests examples
 uv run mypy src
 CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85
+uv run --group docs mkdocs build --strict
 ```
 
-The unit tests mock `colab` and the ClearML API. They must not create or stop a live session.
+The unit tests mock `colab` and the ClearML API; they never create or stop a live session. See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md). Releases are cut from `v*` tags; the image is published to `ghcr.io/rxho/clearml-colab-autoscaler`.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and commit conventions, and [SECURITY.md](SECURITY.md) for reporting vulnerabilities. Releases are cut from `v*` tags; the changelog lives in [CHANGELOG.md](CHANGELOG.md).
+## Compliance and disclaimer
+
+You bring your own Google Colab Pro or Pro+ subscription and your own `google-colab-cli` installation, and you are responsible for complying with Google Colab's Terms of Service. `clearml-colab-autoscaler` is an independent, MIT-licensed community project, not affiliated with or endorsed by Google or ClearML.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+[MIT](LICENSE)
