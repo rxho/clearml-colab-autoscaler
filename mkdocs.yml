@@ -1,0 +1,79 @@
+site_name: clearml-colab-autoscaler
+site_description: Cost-aware ClearML compute pool on Google Colab GPUs and TPUs
+site_url: https://rxho.github.io/clearml-colab-autoscaler/
+repo_url: https://github.com/rxho/clearml-colab-autoscaler
+repo_name: rxho/clearml-colab-autoscaler
+edit_uri: edit/main/docs/
+copyright: Copyright &copy; 2026 clearml-colab-autoscaler contributors, MIT licensed
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - content.code.copy
+    - content.code.select
+    - search.suggest
+    - search.highlight
+    - search.share
+  icon:
+    repo: fontawesome/brands/github
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - tables
+  - toc:
+      permalink: true
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js
+  - assets/mermaid.js
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - getting-started/index.md
+      - Quickstart: getting-started/quickstart.md
+  - Guides:
+      - guides/index.md
+      - Multi-account pool: guides/multi-account.md
+      - Native TPU: guides/tpu.md
+      - GPU upgrade: guides/gpu-upgrade.md
+      - Datasets: guides/datasets.md
+      - Observability: guides/observability.md
+  - Reference:
+      - reference/index.md
+      - Configuration: reference/configuration.md
+      - CLI: reference/cli.md
+      - Troubleshooting: reference/troubleshooting.md
+      - Architecture: architecture.md

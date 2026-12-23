@@ -123,28 +123,49 @@ Colab's idle reaper monitors Jupyter kernel activity, NOT detached `nohup` subpr
 
 ```text
 clearml-colab-autoscaler/
+├── mkdocs.yml                  # Material docs site, built with --strict in CI
 ├── docs/
+│   ├── index.md, getting-started/, guides/, reference/
+│   ├── assets/                 # cli-quickstart.svg, monitor-dashboard.svg
 │   └── architecture.md
+├── examples/
+│   ├── quickstart_gpu/         # submit.py + train.py with MigrationHelper
+│   ├── tpu_v5e_torch/          # in-process TorchTPU on tpu-p1
+│   ├── cloud_driver_plugin/    # ColabDriver.from_scaler_config
+│   └── docker-compose-stack/   # sidecar, Prometheus, multi-account config
+├── scripts/
+│   ├── healthcheck.py          # image HEALTHCHECK for /healthz
+│   └── gen_config_docs.py      # regenerates docs/reference/configuration.md
 ├── README.md
 ├── LICENSE                       # MIT
 ├── .gitignore
 ├── .dockerignore
 ├── Dockerfile                    # Prebuilt image: uv base + google-colab-cli + package
-├── pyproject.toml                # uv + hatchling, Python >=3.10, ruff, mypy, pytest-cov
+├── pyproject.toml                # uv + hatchling, Python >=3.10; dev and docs groups
 ├── config.example.yaml           # Complete documented config template (zero secrets)
 ├── .github/
 │   └── workflows/
 │       ├── ci-docker.yml         # Test on Python 3.10-3.13, then publish to GHCR
+│       ├── docs.yml             # mkdocs build --strict, then GitHub Pages
 │       └── release.yml          # Tag-driven release
 ├── deploy/
 │   └── compose.colab-scaler.yaml # Pull-only snippet for an existing ClearML stack
 ├── src/
 │   └── clearml_colab_autoscaler/
 │       ├── __init__.py
-│       ├── config.py
-│       ├── redact.py
-│       ├── colab_cli.py
-│       ├── keepalive.py
+│       ├── __init__.py          # exports declare_datasets, ensure_datasets, MigrationHelper
+│       ├── config.py            # ScalerConfig: YAML + COLAB_SCALER_* overrides
+│       ├── redact.py            # secret, token, and webhook URL redaction
+│       ├── colab_cli.py         # google-colab-cli wrapper and session parser
+│       ├── auth.py              # zero-gcloud `auth login` (OAuth2 PKCE)
+│       ├── keepalive.py         # rotating Jupyter kernel heartbeat
+│       ├── monitor.py           # ClearML pool monitor task and diagnostics
+│       ├── observability.py     # /healthz and Prometheus /metrics
+│       ├── webhooks.py          # Webhook alerts
+│       ├── migration.py         # task-side MigrationHelper
+│       ├── dataset_cache.py     # DatasetCache, declare_datasets, ensure_datasets
+│       ├── prefetch.py          # clearml-colab-prefetch daemon
+│       ├── doctor.py            # doctor and status commands
 │       ├── common.py            # ScalerAction and helpers shared by the scaler modules
 │       ├── state.py              # ScalerState
 │       ├── recovery.py           # OrphanRecoveryMixin
@@ -153,9 +174,7 @@ clearml-colab-autoscaler/
 │       ├── driver.py             # Official ColabDriver(CloudDriver)
 │       ├── bootstrap.py          # clearml.conf and bootstrap script rendering
 │       ├── orphan_watch.py       # OrphanWatchMixin
-│       ├── observability.py      # /healthz and Prometheus /metrics
-│       ├── webhooks.py           # Webhook alerts
-│       └── cli.py
+│       └── cli.py                # run, auth, init-queues, doctor, status
 └── tests/
     ├── test_redact.py
     ├── test_colab_cli.py
@@ -356,3 +375,32 @@ URL is registered as a secret and every log line shows only its origin.
 The keepalive now classifies a disconnect by the error text. The first
 transient failure of a session is a warning, further ones are debug, and a
 recovered session is an info line.
+
+## Flagship docs and examples (v0.9.0)
+
+The README is a landing page: value proposition, badges, the architecture
+diagram, a comparison table, a five-minute quickstart, and one snippet per
+capability that links to the full guide. The deep dives moved to the MkDocs
+Material site under `docs/`, published to GitHub Pages by `.github/workflows/docs.yml`
+once the repository variable `ENABLE_GITHUB_PAGES` is `true`. Until then the
+workflow only runs `mkdocs build --strict`, so `main` stays green.
+
+`docs/reference/configuration.md` is not written by hand: `scripts/gen_config_docs.py`
+renders every YAML key, type, default, and `COLAB_SCALER_*` override from the
+dataclass, and `tests/test_docs.py` fails when the page and `config.py`
+disagree. The same test parses every `examples/**/*.py` with `ast` and every
+`docs/assets/*.svg` as XML.
+
+The two visuals in `docs/assets/` are hand-built SVG with no external fonts or
+links, each under 30 KB. The terminal card shows `doctor` and `status` with
+scrubbed hosts; the dashboard card shows the balance trajectories, worker GPU
+utilization and power, and the annotated upgrade transition that the monitor
+task and `/metrics` expose.
+
+`examples/` holds four runnable directories, linted with the same `ruff` config
+as the source. `quickstart_gpu` submits a `migratable` task whose training loop
+restores the parent checkpoint; `tpu_v5e_torch` trains in-process on a Colab
+TPU v5e, since importing `torch` takes the exclusive chip lock;
+`cloud_driver_plugin` builds `ColabDriver` from the scaler config and shows the
+prefix guard; `docker-compose-stack` is the sidecar with Prometheus, a
+multi-account config, and a Cloudflare Tunnel ingress.

@@ -10,6 +10,9 @@ venv/
 dist/
 build/
 
+# MkDocs build output
+site/
+
 # uv
 .uv/
 uv.lock

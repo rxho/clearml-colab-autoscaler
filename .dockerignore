@@ -10,3 +10,7 @@ uv.lock
 *.local.yaml
 config.yaml
 state.json
+docs
+examples
+site
+mkdocs.yml
