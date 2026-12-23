@@ -104,17 +104,11 @@ class DatasetSpec:
                 )
         for digest in self.sha256:
             if not str(digest).strip():
-                raise DatasetValidationError(
-                    f"dataset {self.key} has an empty sha256 entry"
-                )
+                raise DatasetValidationError(f"dataset {self.key} has an empty sha256 entry")
         if self.format not in _ALL_FORMATS:
-            raise DatasetValidationError(
-                f"dataset {self.key} has unknown format {self.format!r}"
-            )
+            raise DatasetValidationError(f"dataset {self.key} has unknown format {self.format!r}")
         if self.strip_components < 0:
-            raise DatasetValidationError(
-                f"dataset {self.key} strip_components must be >= 0"
-            )
+            raise DatasetValidationError(f"dataset {self.key} strip_components must be >= 0")
         if self.size_gb < 0:
             raise DatasetValidationError(f"dataset {self.key} size_gb must be >= 0")
         if self.sha256 and len(self.sha256) not in (1, len(self.urls)):
@@ -195,17 +189,13 @@ def parse_dataset_specs(raw: Any) -> dict[str, DatasetSpec]:
     for key, value in entries.items():
         name = str(key)
         if not isinstance(value, Mapping) or not ("url" in value or "urls" in value):
-            raise DatasetValidationError(
-                f"dataset {name} must map to an object with url or urls"
-            )
+            raise DatasetValidationError(f"dataset {name} must map to an object with url or urls")
         urls_value = value.get("urls")
         if urls_value is None:
             urls_value = [value.get("url")]
         if isinstance(urls_value, str):
             urls_value = [urls_value]
-        urls = tuple(
-            str(url).strip() for url in urls_value if str(url or "").strip()
-        )
+        urls = tuple(str(url).strip() for url in urls_value if str(url or "").strip())
         sha = value.get("sha256") or ()
         if isinstance(sha, str):
             sha = (sha.strip(),) if sha.strip() else ()
@@ -461,9 +451,7 @@ def _parallel_range_download(
                         while remaining > 0:
                             block = response.read(min(chunk_size, remaining))
                             if not block:
-                                raise DatasetCacheError(
-                                    f"short range read for {redact_url(url)}"
-                                )
+                                raise DatasetCacheError(f"short range read for {redact_url(url)}")
                             handle.write(block)
                             remaining -= len(block)
                 return end - start + 1
@@ -471,8 +459,7 @@ def _parallel_range_download(
                 attempt += 1
                 if attempt >= max(1, retries):
                     raise DatasetCacheError(
-                        f"range download failed for {redact_url(url)}: "
-                        f"{_redact_text(str(exc))}"
+                        f"range download failed for {redact_url(url)}: {_redact_text(str(exc))}"
                     ) from exc
                 time.sleep(min(2.0, 0.5 * attempt))
 
@@ -549,11 +536,7 @@ def _extract_zip_member(
     unpack_dir: Path,
     strip: int,
 ) -> None:
-    parts = [
-        part
-        for part in info.filename.replace("\\", "/").split("/")
-        if part not in ("", ".")
-    ]
+    parts = [part for part in info.filename.replace("\\", "/").split("/") if part not in ("", ".")]
     if info.is_dir() or info.filename.endswith("/"):
         return
     if len(parts) <= strip:
@@ -592,9 +575,7 @@ class DatasetCache:
         self.mount_root = self._resolve_mount_root(mount_root)
         # Our own pins are process-local scratch; never leak them past exit.
         atexit.register(self.release_pins)
-        self.local_map = {
-            str(key): Path(str(path)) for key, path in dict(local_map or {}).items()
-        }
+        self.local_map = {str(key): Path(str(path)) for key, path in dict(local_map or {}).items()}
         self.local_search_dirs = [Path(str(path)) for path in list(local_search_dirs or [])]
         self.min_free_gb = float(min_free_gb)
         self.min_free_pct = float(min_free_pct)
@@ -870,9 +851,7 @@ class DatasetCache:
                     use_aria2=self.use_aria2,
                 )
                 if spec.sha256:
-                    expected = (
-                        spec.sha256[0] if len(spec.sha256) == 1 else spec.sha256[index]
-                    )
+                    expected = spec.sha256[0] if len(spec.sha256) == 1 else spec.sha256[index]
                     actual = _sha256_file(target)
                     if actual != expected.lower():
                         raise DatasetCacheError(
@@ -899,9 +878,7 @@ class DatasetCache:
         self.ready_root.mkdir(parents=True, exist_ok=True)
         backup = None
         if ready_dir.exists():
-            backup = self.staging_root / (
-                f"{ready_dir.name}.old.{os.getpid()}.{time.time_ns()}"
-            )
+            backup = self.staging_root / (f"{ready_dir.name}.old.{os.getpid()}.{time.time_ns()}")
             os.rename(ready_dir, backup)
         try:
             os.rename(unpack_dir, ready_dir)
@@ -1167,9 +1144,7 @@ def ensure_datasets(
 ) -> dict[str, Path]:
     """Two-call task API: hydrate datasets and return ``{key: mount_path}``."""
     env = os.environ
-    resolved_cache_root = (
-        cache_root or env.get("CLEARML_DATA_CACHE_ROOT") or _default_cache_root()
-    )
+    resolved_cache_root = cache_root or env.get("CLEARML_DATA_CACHE_ROOT") or _default_cache_root()
     resolved_mount_root = mount_root or env.get("CLEARML_DATA_MOUNT_ROOT") or "/data"
     resolved_local_map = (
         local_map
@@ -1182,19 +1157,13 @@ def ensure_datasets(
         else parse_search_dirs_env(env.get("CLEARML_DATA_SEARCH_DIRS"))
     )
     resolved_min_free_gb = float(
-        min_free_gb
-        if min_free_gb is not None
-        else (env.get("CLEARML_DATA_MIN_FREE_GB") or 5.0)
+        min_free_gb if min_free_gb is not None else (env.get("CLEARML_DATA_MIN_FREE_GB") or 5.0)
     )
     resolved_min_free_pct = float(
-        min_free_pct
-        if min_free_pct is not None
-        else (env.get("CLEARML_DATA_MIN_FREE_PCT") or 5.0)
+        min_free_pct if min_free_pct is not None else (env.get("CLEARML_DATA_MIN_FREE_PCT") or 5.0)
     )
     resolved_connections = int(
-        connections
-        if connections is not None
-        else (env.get("CLEARML_DATA_CONNECTIONS") or 16)
+        connections if connections is not None else (env.get("CLEARML_DATA_CONNECTIONS") or 16)
     )
     merged: dict[str, DatasetSpec] = {}
     if task is not None:

@@ -269,8 +269,7 @@ class PoolMonitor:
             for session in sessions
         }
         hardware_accounts = {
-            str(_get(session, "name")): str(_get(session, "account") or "")
-            for session in sessions
+            str(_get(session, "name")): str(_get(session, "account") or "") for session in sessions
         }
         managed_busy = managed_idle = external_busy = external_idle = 0
         busy: list[tuple[str, str, str]] = []
@@ -622,9 +621,7 @@ class PoolMonitor:
         entries: list[dict[str, Any]] = []
         if usage:
             entries.append(scalar("Colab / Balance (CU)", "balance", usage["balance"]))
-            entries.append(
-                scalar("Colab / Usage Rate (CU/hr)", "total", usage["usage_rate"])
-            )
+            entries.append(scalar("Colab / Usage Rate (CU/hr)", "total", usage["usage_rate"]))
             if float(usage["usage_rate"]) > 0:
                 hours = float(usage["balance"]) / float(usage["usage_rate"])
                 entries.append(scalar("Colab / Hours Remaining", "hours", hours))
@@ -653,9 +650,7 @@ class PoolMonitor:
             "queue_backlog",
         ):
             entries.append(scalar("Pool / Active Workers", key, pool[key]))
-        entries.append(
-            scalar("Pool / Max Warm Idle (min)", "minutes", pool["warm_idle_minutes"])
-        )
+        entries.append(scalar("Pool / Max Warm Idle (min)", "minutes", pool["warm_idle_minutes"]))
         for row in telemetry["workers"].values():
             if row["gpu_utilization"] is not None:
                 entries.append(

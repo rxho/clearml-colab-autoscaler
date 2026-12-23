@@ -32,10 +32,7 @@ class NS:
 
 
 DATASETS_YAML = (
-    "datasets:\n"
-    "  {key}:\n"
-    "    url: https://storage.example.com/{key}.tar.gz\n"
-    "    format: tar.gz\n"
+    "datasets:\n  {key}:\n    url: https://storage.example.com/{key}.tar.gz\n    format: tar.gz\n"
 )
 
 

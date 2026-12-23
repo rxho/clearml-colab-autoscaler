@@ -430,9 +430,7 @@ class ScalerConfig:
                     auth_mode=(account.auth_mode or self.auth_mode).strip().lower(),
                     max_l4=self.max_account_l4 if account.max_l4 is None else int(account.max_l4),
                     max_tpu=(
-                        self.max_account_tpu
-                        if account.max_tpu is None
-                        else int(account.max_tpu)
+                        self.max_account_tpu if account.max_tpu is None else int(account.max_tpu)
                     ),
                     priority=account.priority,
                     enabled=True,
@@ -550,8 +548,7 @@ class ScalerConfig:
         self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
         if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
             raise ConfigError(
-                "orphan_recovery_mode must be one of "
-                "clone_if_progress, always_clone, reset"
+                "orphan_recovery_mode must be one of clone_if_progress, always_clone, reset"
             )
         try:
             validate_keepalive_timeouts(
@@ -591,11 +588,7 @@ class ScalerConfig:
             "upgrade_verify_seconds",
             self.upgrade_verify_seconds,
         )
-        if not (
-            self.bootstrap_os_timeout_seconds
-            > self.bootstrap_exec_timeout_seconds
-            > 0
-        ):
+        if not (self.bootstrap_os_timeout_seconds > self.bootstrap_exec_timeout_seconds > 0):
             raise ConfigError(
                 "bootstrap timeout invariant violated: "
                 "os_timeout > exec_timeout > 0 "

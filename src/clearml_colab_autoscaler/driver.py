@@ -198,13 +198,9 @@ def _daemon_launch(
         env_bits.append(f"{key}={shlex.quote(value)}")
     cpu_only_flag = "--cpu-only " if cpu_only else ""
     return (
-        "nohup env "
-        + " ".join(env_bits)
-        + " "
+        "nohup env " + " ".join(env_bits) + " "
         "clearml-agent --config-file /root/clearml.conf daemon "
-        f"--queue {quoted_queues} "
-        + cpu_only_flag
-        + "--foreground "
+        f"--queue {quoted_queues} " + cpu_only_flag + "--foreground "
         "> /content/clearml_agent.log 2>&1 & "
         'pid=$!; echo "$pid" > /content/clearml_agent.pid; '
         "sleep 1; "
@@ -234,9 +230,7 @@ def _prefetch_daemon_launch(
     """Non-fatal companion prefetch daemon launched beside the agent."""
     quoted_queues = " ".join(shlex.quote(queue) for queue in queues)
     env_values = {"CLEARML_WORKER_ID": worker_id, **data_env}
-    env_prefix = " ".join(
-        f"{key}={shlex.quote(str(value))}" for key, value in env_values.items()
-    )
+    env_prefix = " ".join(f"{key}={shlex.quote(str(value))}" for key, value in env_values.items())
     flags = [
         "--config-file /root/clearml.conf",
         f"--worker-id {shlex.quote(worker_id)}",
@@ -400,9 +394,7 @@ class ColabDriver(CloudDriver):
                         config_path=account.config_path or None,
                     ),
                     max_l4=int(
-                        account.max_l4
-                        if account.max_l4 is not None
-                        else self.max_account_l4
+                        account.max_l4 if account.max_l4 is not None else self.max_account_l4
                     ),
                     max_tpu=int(
                         account.max_tpu if account.max_tpu is not None else self.max_account_tpu
@@ -566,9 +558,7 @@ class ColabDriver(CloudDriver):
                 if cooling_tier == tier.upper() and until > now
             }
         cursor = (
-            rr_cursor % len(healthy_slots)
-            if (policy == "round_robin" and healthy_slots)
-            else 0
+            rr_cursor % len(healthy_slots) if (policy == "round_robin" and healthy_slots) else 0
         )
         rotated = healthy_slots[cursor:] + healthy_slots[:cursor]
         indices = {name: index for index, name in enumerate(self._accounts)}
@@ -808,10 +798,14 @@ class ColabDriver(CloudDriver):
                 with self._meta_lock:
                     self.last_metadata = dict(meta)
                     self._metadata_by_session[session_name] = dict(meta)
-                target = (session_name, tier, slot.name, worker_id) if multi else (
-                    session_name,
-                    tier,
-                    worker_id,
+                target = (
+                    (session_name, tier, slot.name, worker_id)
+                    if multi
+                    else (
+                        session_name,
+                        tier,
+                        worker_id,
+                    )
                 )
                 if multi:
                     self.logger.info(
@@ -899,9 +893,7 @@ class ColabDriver(CloudDriver):
     ) -> list[str]:
         busy_tiers = {tier.strip().upper() for tier in (inflight_tiers or set()) if tier}
         with self._meta_lock:
-            watches = [
-                watch for watch in self._pending_orphan_watches if watch.expires_at >= now
-            ]
+            watches = [watch for watch in self._pending_orphan_watches if watch.expires_at >= now]
             self._pending_orphan_watches = []
         remaining: list[_OrphanWatch] = []
         cleaned: list[str] = []

@@ -82,8 +82,7 @@ def redact_args(args: object) -> object:
         return tuple(redact(item) if isinstance(item, str) else item for item in args)
     if isinstance(args, dict):
         return {
-            key: redact(value) if isinstance(value, str) else value
-            for key, value in args.items()
+            key: redact(value) if isinstance(value, str) else value for key, value in args.items()
         }
     if isinstance(args, str):
         return redact(args)

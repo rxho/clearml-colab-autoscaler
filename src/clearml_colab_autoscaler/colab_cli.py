@@ -55,6 +55,7 @@ def _resolve_colab_python(colab_bin: str) -> str:
             return interpreter
     raise ColabCommandError(f"cannot resolve Python interpreter beside {resolved}")
 
+
 _ALLOCATION_MARKERS = (
     "503",
     "502",
@@ -244,8 +245,7 @@ class ColabCLI:
             detail = _summarize_error(result.stderr or result.stdout or "colab sessions failed")
             raise ColabTransientError(detail)
         return [
-            replace(session, account=self.account_name)
-            for session in parse_sessions(result.stdout)
+            replace(session, account=self.account_name) for session in parse_sessions(result.stdout)
         ]
 
     def get_usage(self, timeout: float = DEFAULT_LIST_TIMEOUT) -> ColabUsage:
@@ -323,8 +323,7 @@ class ColabCLI:
             _kill_process_group(proc)
             stdout, stderr = proc.communicate()
             raise ColabTimeoutError(
-                f"colab unassign exceeded os timeout {timeout}s: "
-                f"{redact(stderr or stdout or '')}"
+                f"colab unassign exceeded os timeout {timeout}s: {redact(stderr or stdout or '')}"
             ) from exc
         result = CommandResult(proc.returncode or 0, stdout or "", stderr or "")
         if result.returncode != 0:

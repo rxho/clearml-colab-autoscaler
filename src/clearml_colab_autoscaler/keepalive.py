@@ -142,11 +142,7 @@ class KeepaliveManager:
         if stop is not None:
             stop.set()
         self._cli_for(session_name).cancel(f"exec:{session_name}")
-        if (
-            thread is not None
-            and thread.is_alive()
-            and thread is not threading.current_thread()
-        ):
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=self.join_timeout)
 
     def stop_all(self) -> None:

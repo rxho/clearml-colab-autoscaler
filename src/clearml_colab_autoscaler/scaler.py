@@ -190,9 +190,7 @@ class ColabPoolScaler:
         self.keepalive = keepalive or driver.keepalive_manager
         self.dry_run = dry_run
         self._clock = clock or time.time
-        self._async_spin_up = (
-            bool(config.async_spin_up) if async_spin_up is None else async_spin_up
-        )
+        self._async_spin_up = bool(config.async_spin_up) if async_spin_up is None else async_spin_up
         self._inflight_lock = threading.Lock()
         self._inflight: dict[str, _InflightSpinUp] = {}
         self._completed_spin_ups: list[_SpinUpResult] = []
@@ -263,13 +261,9 @@ class ColabPoolScaler:
         for res in completed:
             if res.is_transient:
                 self._mark_lane_transient(res.lane, res.finished_at)
-                self.logger.error(
-                    "spin up aborted by transient colab error: %s", res.error or ""
-                )
+                self.logger.error("spin up aborted by transient colab error: %s", res.error or "")
                 actions.append(
-                    ScalerAction(
-                        "SPIN_UP_ABORTED", queue=res.queue_name, detail=res.error or ""
-                    )
+                    ScalerAction("SPIN_UP_ABORTED", queue=res.queue_name, detail=res.error or "")
                 )
             elif res.error is not None:
                 self._note_lane_failure(res.lane, res.finished_at)
@@ -817,9 +811,7 @@ class ColabPoolScaler:
         """Allocation hints shared by queue spin-up and the upgrade probe."""
         return {
             "tier_fallback": list(tiers),
-            "tier_queues": dict(
-                self.config.tier_queues if tier_queues is None else tier_queues
-            ),
+            "tier_queues": dict(self.config.tier_queues if tier_queues is None else tier_queues),
             "queues": list(self.config.queues if queues is None else queues),
             "resource_name": self.config.resource_name,
             "tpu_resource_name": self.config.tpu_resource_name,
@@ -851,8 +843,7 @@ class ColabPoolScaler:
                 )
             ]
         detail = (
-            f"queues={','.join(self.config.queues)} "
-            f"demand={len(eligible)} first_queue={queue_name}"
+            f"queues={','.join(self.config.queues)} demand={len(eligible)} first_queue={queue_name}"
         )
         if self.dry_run:
             return [ScalerAction("WOULD_SPIN_UP", queue=queue_name, detail=detail)]
@@ -874,9 +865,7 @@ class ColabPoolScaler:
                 self._inflight[lane] = handle
             thread.start()
             return [
-                ScalerAction(
-                    "SPIN_UP_STARTED", queue=queue_name, detail=f"lane={lane} {detail}"
-                )
+                ScalerAction("SPIN_UP_STARTED", queue=queue_name, detail=f"lane={lane} {detail}")
             ]
         try:
             session_name = self.driver.spin_up_worker(
@@ -1604,9 +1593,7 @@ class ColabPoolScaler:
         idle = self._idle_managed(managed, planned_down)
         if any(self._listens_to(worker, queue_name) for worker in idle):
             return True
-        return any(
-            _task_id(worker) is None and _watches(worker, queue_name) for worker in external
-        )
+        return any(_task_id(worker) is None and _watches(worker, queue_name) for worker in external)
 
     def _track_presence(self, sessions: list[ColabSession], managed: list[Any], now: float) -> None:
         online_ids = {self._session_of(worker) for worker in managed}
@@ -1693,9 +1680,7 @@ class ColabPoolScaler:
         actions: list[ScalerAction] = []
         for key in list(self.state.migrations):
             actions.extend(
-                self._advance_migration(
-                    key, sessions, managed, external, queues, now, planned_down
-                )
+                self._advance_migration(key, sessions, managed, external, queues, now, planned_down)
             )
         if self.state.migrations:
             return actions
@@ -2053,9 +2038,7 @@ class ColabPoolScaler:
             if any(action.kind == "SPIN_DOWN_UNVERIFIED" for action in actions):
                 return actions
             self.state.migrations.pop(key, None)
-            actions.append(
-                ScalerAction("UPGRADE_CUTOVER", session_name=source, task_id=new_task)
-            )
+            actions.append(ScalerAction("UPGRADE_CUTOVER", session_name=source, task_id=new_task))
             return actions
         if not target_ok and now - started > self.config.upgrade_verify_seconds:
             self._abandon_migration(key, "upgraded task did not start on the target tier")

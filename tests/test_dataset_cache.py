@@ -786,10 +786,13 @@ def test_mixed_multi_url_auto_formats_extract_per_url(
     cache = make_cache(tmp_path)
     tar_part = make_tar(tmp_path, "a.tar.gz", [("multi/a.bin", b"from-tar")])
     zip_part = make_zip(tmp_path, "b.zip", [("multi/b.bin", b"from-zip")])
-    assert DatasetSpec(
-        key="multi",
-        urls=("https://example.com/a.tar.gz", "https://example.com/b.zip"),
-    ).format_for_url(1) == "zip"
+    assert (
+        DatasetSpec(
+            key="multi",
+            urls=("https://example.com/a.tar.gz", "https://example.com/b.zip"),
+        ).format_for_url(1)
+        == "zip"
+    )
 
     def download(url: str, dest_path: object, **_kwargs: object) -> int:
         blob = tar_part if url.endswith("a.tar.gz") else zip_part
