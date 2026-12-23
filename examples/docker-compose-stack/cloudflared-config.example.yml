@@ -1,0 +1,27 @@
+# Minimal Cloudflare Tunnel ingress for a self-hosted ClearML server.
+#
+# Colab VMs cannot reach LAN names, so expose three hostnames and point the
+# scaler config at them:
+#
+#   worker_web_server:    https://clearml.example.com
+#   worker_api_server:    https://clearml-api.example.com
+#   worker_files_server:  https://clearml-files.example.com
+#
+# Route each hostname straight to its own service. Do not proxy the API or the
+# files server through the web server's /api rewrite: the ClearML SDK on the VM
+# talks to the API host and the files host directly.
+
+tunnel: 00000000-0000-0000-0000-000000000000
+credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
+
+ingress:
+  # Web server (UI). It serves the static app and proxies /api to the API.
+  - hostname: clearml.example.com
+    service: http://webserver:8080
+  # API server: the SDK posts to <api_host>/.api/v*/... .
+  - hostname: clearml-api.example.com
+    service: http://apiserver:8008
+  # Files server: uploads and downloads of artifacts and models.
+  - hostname: clearml-files.example.com
+    service: http://fileserver:8081
+  - http_status: 404

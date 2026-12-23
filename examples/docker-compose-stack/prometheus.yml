@@ -1,0 +1,14 @@
+# Scrape the autoscaler sidecar. With several replicas, replace the target with
+# the service name and add a `relabel_configs` entry for the instance label.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: colab-autoscaler
+    static_configs:
+      - targets: ["colab-autoscaler:9108"]
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: "clearml_colab_.*"
+        action: keep

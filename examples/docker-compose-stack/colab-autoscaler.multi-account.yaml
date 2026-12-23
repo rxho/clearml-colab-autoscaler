@@ -1,0 +1,80 @@
+# Multi-account pool with a native TPU lane, metrics, and webhook alerts.
+# Copy next to compose.yaml, fill in the credentials outside git, and start.
+
+clearml:
+  # LAN addresses: what the scaler container dials.
+  api_server: http://apiserver:8008
+  web_server: http://webserver:8080
+  files_server: http://fileserver:8081
+  # Public addresses: what the Colab VMs dial.
+  worker_api_server: https://clearml-api.example.com
+  worker_web_server: https://clearml.example.com
+  worker_files_server: https://clearml-files.example.com
+  access_key: ""
+  secret_key: ""
+
+colab:
+  bin: colab
+  auth_mode: adc
+  session_prefix: cml-colab-
+  tier_fallback: [L4, G4, T4]
+  # Each enabled account with a credentials_file gets its own CLI session store
+  # under state_dir/accounts/<name>/sessions.json.
+  accounts:
+    - name: primary
+      credentials_file: /etc/colab/primary.json
+      max_l4: 2
+      max_tpu: 1
+      priority: 0
+    - name: secondary
+      credentials_file: /etc/colab/secondary.json
+      max_l4: 1
+      max_tpu: 1
+      priority: 1
+  max_account_l4: 2
+  max_account_tpu: 1
+
+scaler:
+  queues:
+    - gpu-high-p0
+    - gpu-high-p1
+    - gpu-low-p0
+    - gpu-low-p1
+    - tpu-p0
+    - tpu-p1
+  queue_tier_fallback:
+    gpu-high-p0: [G4, A100, H100]
+    gpu-high-p1: [G4, A100, H100]
+    gpu-low-p0: [T4]
+    gpu-low-p1: [T4]
+    tpu-p0: [V5E1]
+    tpu-p1: [V5E1]
+  tier_queues:
+    G4: [gpu-high-p0, gpu-high-p1]
+    A100: [gpu-high-p0, gpu-high-p1]
+    H100: [gpu-high-p0, gpu-high-p1]
+    L4: [gpu-low-p0, gpu-low-p1]
+    T4: [gpu-low-p0, gpu-low-p1]
+    V5E1: [tpu-p0, tpu-p1]
+    V6E1: [tpu-p0, tpu-p1]
+  account_selection_policy: highest_balance
+  # Below this balance no new runtime is created at all.
+  min_cu_balance: 20
+  max_workers: 4
+  metrics_port: 9108
+  metrics_bind: 0.0.0.0
+  webhook_url: ""
+  webhook_format: slack
+  webhook_cooldown_seconds: 1800
+  state_dir: /var/lib/clearml-colab-autoscaler
+
+data_cache:
+  enable_prefetch: false
+
+keepalive:
+  tick_seconds: 20
+  rotate_seconds: 90
+
+bootstrap:
+  exec_timeout_seconds: 300
+  os_timeout_seconds: 360

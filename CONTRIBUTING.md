@@ -13,8 +13,8 @@ git clone https://github.com/rxho/clearml-colab-autoscaler
 cd clearml-colab-autoscaler
 CUDA_VISIBLE_DEVICES='' uv sync
 
-CUDA_VISIBLE_DEVICES='' uv run ruff check src tests
-uv run ruff format --check src tests
+CUDA_VISIBLE_DEVICES='' uv run ruff check src tests examples
+uv run ruff format --check src tests examples
 uv run mypy src
 CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85
 ```
@@ -48,11 +48,12 @@ body explains why.
 
 ## Before you open a pull request
 
-- [ ] `CUDA_VISIBLE_DEVICES='' uv run ruff check src tests` is clean
-- [ ] `uv run ruff format --check src tests` reports no diff and `uv run mypy src` is clean
+- [ ] `CUDA_VISIBLE_DEVICES='' uv run ruff check src tests examples` is clean
+- [ ] `uv run ruff format --check src tests examples` reports no diff and `uv run mypy src` is clean
 - [ ] `CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85` passes
 - [ ] New behavior has a unit test; bug fixes have a regression test
 - [ ] `config.example.yaml` and the README describe any new setting
+- [ ] After adding a config field: `uv run python scripts/gen_config_docs.py`, then `uv run --group docs mkdocs build --strict`
 - [ ] `CHANGELOG.md` has an entry under `Unreleased`
 - [ ] `CUDA_VISIBLE_DEVICES='' uv run clearml-colab-autoscaler --help` still
       works when the CLI changes

@@ -1,0 +1,48 @@
+# Reference stack: the autoscaler sidecar next to an existing ClearML server,
+# plus an optional Prometheus that scrapes /metrics.
+#
+#   docker compose -f examples/docker-compose-stack/compose.yaml up -d
+#
+# Replace the `backend` network with the one your ClearML compose stack uses.
+
+services:
+  colab-autoscaler:
+    image: ghcr.io/rxho/clearml-colab-autoscaler:latest
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      # The image HEALTHCHECK calls /healthz on this port; 0 or unset disables it.
+      COLAB_SCALER_METRICS_PORT: "9108"
+      COLAB_SCALER_STATE_DIR: /var/lib/clearml-colab-autoscaler
+    volumes:
+      - ./colab-autoscaler.multi-account.yaml:/config/config.yaml:ro
+      # One read-only ADC file per Google account.
+      - ./adc/primary.json:/etc/colab/primary.json:ro
+      - ./adc/secondary.json:/etc/colab/secondary.json:ro
+      - ./data/colab-cli:/root/.config/colab-cli
+      - ./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler
+    ports:
+      # Bind /metrics and /healthz to the host only; they have no authentication.
+      - "127.0.0.1:9108:9108"
+    networks:
+      - backend
+
+  prometheus:
+    # Optional: omit this service and scrape from an existing Prometheus.
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - backend
+    depends_on:
+      - colab-autoscaler
+
+networks:
+  backend:
+    external: true
+    name: backend

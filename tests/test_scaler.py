@@ -1099,8 +1099,8 @@ def test_dockerfile_and_ci_workflow_are_publishable() -> None:
     # Every supported interpreter runs lint, format, type-check, and coverage.
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in workflow
     assert "CUDA_VISIBLE_DEVICES='' uv sync --python" in workflow
-    assert "ruff check src tests" in workflow
-    assert "ruff format --check src tests" in workflow
+    assert "ruff check src tests examples" in workflow
+    assert "ruff format --check src tests examples" in workflow
     assert "mypy src" in workflow
     python = "${{ matrix.python-version }}"
     assert f"CUDA_VISIBLE_DEVICES='' uv run --python {python} pytest -v" in workflow
