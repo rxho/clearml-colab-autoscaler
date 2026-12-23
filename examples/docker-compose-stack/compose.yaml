@@ -13,6 +13,9 @@ services:
     environment:
       # The image HEALTHCHECK calls /healthz on this port; 0 or unset disables it.
       COLAB_SCALER_METRICS_PORT: "9108"
+      # The image binds 127.0.0.1 by default. This stack includes a sibling
+      # Prometheus that scrapes colab-autoscaler:9108, so listen on the network.
+      COLAB_SCALER_METRICS_BIND: "0.0.0.0"
       COLAB_SCALER_STATE_DIR: /var/lib/clearml-colab-autoscaler
     volumes:
       - ./colab-autoscaler.multi-account.yaml:/config/config.yaml:ro

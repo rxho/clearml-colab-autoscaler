@@ -372,7 +372,7 @@ class ScalerConfig:
     ghost_worker_grace_seconds: float = 120.0
     max_orphan_recoveries: int = 3
     metrics_port: int = 0
-    metrics_bind: str = "0.0.0.0"
+    metrics_bind: str = "127.0.0.1"
     health_stale_seconds: float = 120.0
     webhook_url: str = ""
     webhook_format: str = "generic"

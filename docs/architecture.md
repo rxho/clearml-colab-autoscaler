@@ -187,7 +187,7 @@ clearml-colab-autoscaler/
 
 The Docker host must not install Python, `uv`, or `google-colab-cli`, and must not build the image itself.
 
-`Dockerfile` starts from `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`, installs `google-colab-cli` with `uv tool install`, copies `pyproject.toml`, `README.md`, and `src`, then runs `uv sync --no-dev --no-editable`. The image entrypoint is `clearml-colab-autoscaler` with default arguments `--config /config/config.yaml`. OCI labels point at `https://github.com/rxho/clearml-colab-autoscaler`.
+`Dockerfile` starts from `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`, installs `google-colab-cli` with `uv tool install`, copies `pyproject.toml`, `README.md`, and `src`, then runs `uv sync --no-dev --no-editable`. It sets `COLAB_SCALER_METRICS_PORT=9108` and `COLAB_SCALER_METRICS_BIND=127.0.0.1`, so the `HEALTHCHECK` probes `/healthz` on loopback out of the box and no port is reachable from outside the container unless `COLAB_SCALER_METRICS_BIND=0.0.0.0` is set for a sibling Prometheus. The image entrypoint is `clearml-colab-autoscaler` with default arguments `--config /config/config.yaml`. OCI labels point at `https://github.com/rxho/clearml-colab-autoscaler`.
 
 `.github/workflows/ci-docker.yml` runs tests on every push and pull request. Pushes to `main` and `v*` tags also build and push `linux/amd64` and `linux/arm64` to `ghcr.io/rxho/clearml-colab-autoscaler`. `main` publishes `latest` and `sha-<short>`. A `v*` tag publishes the corresponding semver tags.
 

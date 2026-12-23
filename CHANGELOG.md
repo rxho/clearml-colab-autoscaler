@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
+### Changed
+
+- `metrics_bind` defaults to `127.0.0.1` instead of `0.0.0.0`: the unauthenticated
+  `/healthz` and `/metrics` endpoints are reachable from loopback only unless
+  `metrics_bind: 0.0.0.0` is set explicitly.
+- The Docker image sets `COLAB_SCALER_METRICS_PORT=9108` and
+  `COLAB_SCALER_METRICS_BIND=127.0.0.1`, so its `HEALTHCHECK` verifies
+  `/healthz` out of the box without exposing a port. `COLAB_SCALER_METRICS_PORT=0`
+  disables it; `COLAB_SCALER_METRICS_BIND=0.0.0.0` lets a sibling Prometheus
+  container scrape `/metrics`.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
@@ -214,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ClearML `CloudDriver` plugin for Colab and a multi-priority Colab GPU pool
   autoscaler with keepalive, idle scale-down, and redaction of secrets.
 
-[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.6.0...v0.7.0

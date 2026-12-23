@@ -23,6 +23,6 @@ clearml-colab-autoscaler status --config examples/docker-compose-stack/colab-aut
 ## Notes
 
 - The `backend` network is the one created by the standard ClearML compose stack. Change its name to match yours.
-- `9108` and `9090` are published on `127.0.0.1` only. `/metrics` and `/healthz` have no authentication.
+- The image binds `127.0.0.1` by default. This stack sets `COLAB_SCALER_METRICS_BIND: "0.0.0.0"` because its Prometheus container scrapes `colab-autoscaler:9108`; drop that variable when you remove Prometheus. `9108` and `9090` are published on `127.0.0.1` only. `/metrics` and `/healthz` have no authentication.
 - ADC files are mounted read-only. With two enabled accounts, each gets its own CLI session store under `state_dir/accounts/<name>/sessions.json`.
 - `/healthz` returns `200` while ClearML is reachable and the last tick is younger than `health_stale_seconds`; the image's `HEALTHCHECK` uses it.

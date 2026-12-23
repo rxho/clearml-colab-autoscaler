@@ -116,6 +116,12 @@ def test_example_yaml_files_parse_and_the_stack_config_loads(monkeypatch: Any) -
     for name in ("compose.yaml", "prometheus.yml", "cloudflared-config.example.yml"):
         assert yaml.safe_load((stack / name).read_text(encoding="utf-8")) is not None, name
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    # That stack ships a sibling Prometheus, so it must opt in to the network bind.
+    sidecar = yaml.safe_load((stack / "compose.yaml").read_text(encoding="utf-8"))["services"][
+        "colab-autoscaler"
+    ]["environment"]
+    assert sidecar["COLAB_SCALER_METRICS_BIND"] == "0.0.0.0"
+    assert str(sidecar["COLAB_SCALER_METRICS_PORT"]) == "9108"
     config = config_module.load_config(stack / "colab-autoscaler.multi-account.yaml")
     config.validate()
     assert [account.name for account in config.resolved_accounts()] == ["primary", "secondary"]

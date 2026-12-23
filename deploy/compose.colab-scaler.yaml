@@ -13,6 +13,9 @@ services:
     environment:
       GOOGLE_APPLICATION_CREDENTIALS: /root/.config/gcloud/application_default_credentials.json
       COLAB_SCALER_STATE_DIR: /var/lib/clearml-colab-autoscaler
+      # The image enables /healthz on 127.0.0.1:9108 by default for its own
+      # HEALTHCHECK. Set COLAB_SCALER_METRICS_BIND: 0.0.0.0 only when another
+      # container (for example Prometheus) must scrape /metrics.
     volumes:
       - ./config/colab-autoscaler.yaml:/config/config.yaml:ro
       - ./config/gcloud:/root/.config/gcloud:ro

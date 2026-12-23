@@ -163,7 +163,7 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.orphan_cleanup_delay_seconds == 60
     # Observability and alerting are opt-in.
     assert config.metrics_port == 0 and config.webhook_url == ""
-    assert config.metrics_bind == "0.0.0.0" and config.health_stale_seconds == 120
+    assert config.metrics_bind == "127.0.0.1" and config.health_stale_seconds == 120
     assert config.tier_cu_per_hour["V5E1"] == 3.43
     assert config.tier_cu_per_hour["V6E1"] == 6.0
     assert "V5E1" not in config.tier_tdp_watts

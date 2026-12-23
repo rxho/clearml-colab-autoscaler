@@ -39,7 +39,7 @@ With `monitor_forward_logs: true` (default), warnings, errors, and key lifecycle
 ```yaml
 scaler:
   metrics_port: 9108
-  metrics_bind: 0.0.0.0
+  metrics_bind: 127.0.0.1
   health_stale_seconds: 120
 ```
 
@@ -50,10 +50,10 @@ scaler:
 | Anything else | `503` |
 
 ```json
-{"status": "ok", "version": "0.9.0", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
+{"status": "ok", "version": "0.9.1", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
 ```
 
-The Docker image's `HEALTHCHECK` calls `/healthz` every 30 seconds when `COLAB_SCALER_METRICS_PORT` is set; with the variable unset or `0` the check exits `0` immediately. The server is not started under `--once` or `--dry-run`.
+The Docker image enables the endpoints out of the box: `COLAB_SCALER_METRICS_PORT=9108` and `COLAB_SCALER_METRICS_BIND=127.0.0.1` are image defaults, so its `HEALTHCHECK` calls `/healthz` every 30 seconds on loopback with no extra config and nothing is reachable from outside the container. Set `COLAB_SCALER_METRICS_PORT=0` to turn the server and the probe off. The server is not started under `--once` or `--dry-run`.
 
 ## `/metrics`
 
@@ -124,7 +124,7 @@ groups:
 ```
 
 !!! warning "No authentication"
-    `/healthz` and `/metrics` have no authentication and `metrics_bind` defaults to `0.0.0.0`. Bind to a private interface, publish the port on `127.0.0.1` only, or keep it behind a firewall.
+    `/healthz` and `/metrics` have no authentication. `metrics_bind` defaults to `127.0.0.1`, so nothing outside the host or container can reach them. Set `metrics_bind: 0.0.0.0` (or `COLAB_SCALER_METRICS_BIND=0.0.0.0`) only for a sibling Prometheus container, publish the port on `127.0.0.1` only, and keep it off the public network. The image `HEALTHCHECK` always probes `127.0.0.1`, so a bind address must include loopback (`127.0.0.1` or `0.0.0.0`).
 
 ## Webhooks
 

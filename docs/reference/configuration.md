@@ -116,7 +116,7 @@ An environment value always wins over the YAML file.
 | `ghost_worker_grace_seconds` | float | `120.0` | `COLAB_SCALER_GHOST_WORKER_GRACE_SECONDS` | Grace before a lost worker's task is recovered. |
 | `max_orphan_recoveries` | int | `3` | `COLAB_SCALER_MAX_ORPHAN_RECOVERIES` | Recoveries per lineage before `ORPHAN_RECOVERY_CAP_REACHED`. |
 | `metrics_port` | int | `0` | `COLAB_SCALER_METRICS_PORT` | HTTP port for `/healthz` and `/metrics`. `0` disables the server. |
-| `metrics_bind` | str | `'0.0.0.0'` | `COLAB_SCALER_METRICS_BIND` | Address the HTTP server binds. |
+| `metrics_bind` | str | `'127.0.0.1'` | `COLAB_SCALER_METRICS_BIND` | Address the HTTP server binds. |
 | `health_stale_seconds` | float | `120.0` | `COLAB_SCALER_HEALTH_STALE_SECONDS` | A tick older than this makes `/healthz` answer 503. |
 | `webhook_url` | str | `''` | `COLAB_SCALER_WEBHOOK_URL` | Webhook to send alerts to. A credential: redacted from every log line. |
 | `webhook_format` | str | `'generic'` | `COLAB_SCALER_WEBHOOK_FORMAT` | `generic`, `slack`, `discord`, or `feishu`. |

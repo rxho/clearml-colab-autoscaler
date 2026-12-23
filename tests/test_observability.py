@@ -16,7 +16,7 @@ import pytest
 from clearml_colab_autoscaler import __version__, cli
 from clearml_colab_autoscaler.colab_cli import ColabSession, ColabTransientError
 from clearml_colab_autoscaler.common import ScalerAction
-from clearml_colab_autoscaler.config import ConfigError, ScalerConfig
+from clearml_colab_autoscaler.config import ConfigError, ScalerConfig, load_config
 from clearml_colab_autoscaler.observability import (
     CONTENT_TYPE,
     MetricsStore,
@@ -26,7 +26,7 @@ from clearml_colab_autoscaler.observability import (
     format_value,
     snapshot_from_pool,
 )
-from test_config import _make_config
+from test_config import _make_config, write_yaml
 from test_scaler import NS, Clock, _queue, _session, make_scaler
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -415,6 +415,32 @@ def test_dockerfile_ships_a_healthcheck_that_tolerates_disabled_metrics() -> Non
     assert "HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3" in dockerfile
     assert 'CMD ["python3", "/usr/local/bin/colab-scaler-healthcheck"]' in dockerfile
     assert "COPY scripts/healthcheck.py /usr/local/bin/colab-scaler-healthcheck" in dockerfile
+    # Zero-config liveness on loopback: the image enables the endpoints itself.
+    assert "ENV COLAB_SCALER_METRICS_PORT=9108" in dockerfile
+    assert "COLAB_SCALER_METRICS_BIND=127.0.0.1" in dockerfile
+    assert "EXPOSE 9108" not in dockerfile  # no implied external bind
+    # The defaults are set before the HEALTHCHECK directive that relies on them.
+    assert dockerfile.index("ENV COLAB_SCALER_METRICS_PORT") < dockerfile.index(
+        "\nHEALTHCHECK --interval"
+    )
+
+
+def test_metrics_server_binds_loopback_unless_told_otherwise(tmp_path: Path) -> None:
+    """The endpoints have no auth, so the default must not be reachable off-box."""
+    assert ScalerConfig().metrics_bind == "127.0.0.1"
+    assert ScalerConfig().metrics_port == 0  # bare metal stays off until enabled
+    loopback = load_config(write_yaml(tmp_path, "scaler:\n  metrics_port: 9108\n"), environ={})
+    assert loopback.metrics_bind == "127.0.0.1"
+    exposed = load_config(
+        write_yaml(tmp_path, "scaler:\n  metrics_port: 9108\n  metrics_bind: 0.0.0.0\n"),
+        environ={},
+    )
+    assert exposed.metrics_bind == "0.0.0.0"
+    overridden = load_config(
+        write_yaml(tmp_path, "scaler:\n  queues: [q0]\n"),
+        environ={"COLAB_SCALER_METRICS_BIND": "0.0.0.0"},
+    )
+    assert overridden.metrics_bind == "0.0.0.0"
 
 
 def _probe(port: str | None) -> int:
@@ -449,7 +475,7 @@ def test_healthcheck_script(tmp_path: Path) -> None:
 
 def test_metrics_config_validation() -> None:
     assert ScalerConfig().metrics_port == 0
-    assert ScalerConfig().metrics_bind == "0.0.0.0"
+    assert ScalerConfig().metrics_bind == "127.0.0.1"
     assert ScalerConfig().health_stale_seconds == 120.0
     with pytest.raises(ConfigError, match="metrics_port"):
         _make_config(metrics_port=65536)

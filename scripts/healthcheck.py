@@ -1,7 +1,10 @@
 """Container ``HEALTHCHECK`` for the autoscaler's ``/healthz`` endpoint.
 
-Standard library only, so it runs on the image's bare ``python3``. Deployments
-that leave metrics disabled must stay healthy: with no
+Standard library only, so it runs on the image's bare ``python3``. The image
+enables the endpoints on loopback by default (``COLAB_SCALER_METRICS_PORT=9108``,
+``COLAB_SCALER_METRICS_BIND=127.0.0.1``), so this probe works with no extra
+config. The probe always targets loopback; a bind address must include it.
+Deployments that turn metrics off stay healthy: with no
 ``COLAB_SCALER_METRICS_PORT`` (or ``0``) the check exits ``0`` without probing.
 """
 

@@ -11,7 +11,7 @@ from .dataset_cache import (
 )
 from .migration import MigrationHelper
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 __all__ = [
     "DatasetCache",

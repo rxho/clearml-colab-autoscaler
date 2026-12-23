@@ -116,12 +116,15 @@ services:
     restart: unless-stopped
     environment:
       COLAB_SCALER_STATE_DIR: /var/lib/clearml-colab-autoscaler
-      COLAB_SCALER_METRICS_PORT: "9108"       # enables /healthz and /metrics
+      # /healthz on 127.0.0.1:9108 is the image default; nothing to set.
+      # COLAB_SCALER_METRICS_BIND: "0.0.0.0"  # only for a sibling Prometheus
     volumes:
       - ./config/config.yaml:/config/config.yaml:ro
       - ./config/gcloud:/root/.config/gcloud:ro
       - ./data/colab-cli:/root/.config/colab-cli
       - ./data/colab-autoscaler:/var/lib/clearml-colab-autoscaler
+    ports:
+      - "127.0.0.1:9108:9108"                 # host-local; drop when not needed
     networks: [backend]
 ```
 

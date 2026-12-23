@@ -100,7 +100,7 @@ colab:
     - name: primary
       credentials_file: /etc/colab/primary.json
 scaler:
-  metrics_port: 9108
+  metrics_port: 9108             # Docker image default: /healthz on 127.0.0.1:9108
 ```
 
 ### 3. Create queues and run the pre-flight check
@@ -182,7 +182,7 @@ Guide: [TPU](https://rxho.github.io/clearml-colab-autoscaler/guides/tpu/).
 
 ```yaml
 scaler:
-  metrics_port: 9108
+  metrics_port: 9108             # binds 127.0.0.1; the Docker image enables this by default
   webhook_url: ""          # a credential; redacted from every log line
   webhook_format: slack    # generic, slack, discord, feishu
 ```

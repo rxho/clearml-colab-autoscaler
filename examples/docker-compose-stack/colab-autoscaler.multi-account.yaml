@@ -62,7 +62,7 @@ scaler:
   min_cu_balance: 20
   max_workers: 4
   metrics_port: 9108
-  metrics_bind: 0.0.0.0
+  metrics_bind: 0.0.0.0   # for the sibling Prometheus; 127.0.0.1 otherwise
   webhook_url: ""
   webhook_format: slack
   webhook_cooldown_seconds: 1800
