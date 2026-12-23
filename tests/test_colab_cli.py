@@ -10,6 +10,7 @@ from clearml_colab_autoscaler.colab_cli import (
     DEFAULT_STOP_TIMEOUT,
     ColabAllocationError,
     ColabCLI,
+    ColabCommandError,
     ColabTimeoutError,
     ColabTransientError,
     ColabUsage,
@@ -437,3 +438,128 @@ def test_unassign_endpoint_authenticates_as_owning_account(
     )
     env = seen["env"]
     assert env["GOOGLE_APPLICATION_CREDENTIALS"] == "/etc/colab/second/adc.json"  # type: ignore[index]
+
+
+# Output captured from google-colab-cli 0.8.x. Its daily auto-update check
+# prepends a multi-line banner to stdout of `sessions` and `usage`; the parsers
+# must keep working across such banners.
+UPDATE_BANNER = (
+    "\n"
+    "[colab] A new version of Colab CLI is available: 0.9.0 (current: 0.8.0)\n"
+    "[colab] You can run 'colab update --install' to upgrade in place.\n"
+    "[colab] Run 'uv tool upgrade google-colab-cli' to update.\n"
+    '[colab] To silence this check, set "enable_update_check": false in '
+    "~/.config/colab-cli/settings.json\n"
+    "\n"
+)
+SESSIONS_08X = (
+    "[cml-colab-l4-a1b2c3] ep-abc123 | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+    "[manual-l4] ep-999 | Hardware: L4 | Shape: High-RAM | Variant: GPU\n"
+    "[cml-colab-v5e1-d4e5f6] ep-tpu1 | Hardware: V5E1 | Shape: Standard | Variant: TPU\n"
+    "[?] ep-orphan | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+    "[cml-colab-g4-a7b8c9] ep-g4 | Hardware: G4 | Shape: Standard | Variant: GPU"
+    " | Status: Idle\n"
+)
+USAGE_08X = "Current balance: 87.53 compute units\nUsage rate: 4.66/hr\nActive assignments: 2\n"
+
+
+def test_sessions_parser_handles_google_colab_cli_0_8_output() -> None:
+    sessions = parse_sessions(UPDATE_BANNER + SESSIONS_08X)
+    assert [(s.name, s.endpoint_id, s.hardware, s.shape, s.variant) for s in sessions] == [
+        ("cml-colab-l4-a1b2c3", "ep-abc123", "L4", "Standard", "GPU"),
+        ("manual-l4", "ep-999", "L4", "High-RAM", "GPU"),
+        ("cml-colab-v5e1-d4e5f6", "ep-tpu1", "V5E1", "Standard", "TPU"),
+        ("?", "ep-orphan", "T4", "Standard", "GPU"),
+        ("cml-colab-g4-a7b8c9", "ep-g4", "G4", "Standard", "GPU"),
+    ]
+    assert sessions[2].is_tpu
+    assert not sessions[1].is_tpu
+    # An unnamed orphan is never mistaken for a managed session.
+    assert not sessions[3].name.startswith("cml-colab-")
+
+
+def test_usage_parser_handles_google_colab_cli_0_8_output() -> None:
+    assert parse_usage(UPDATE_BANNER + USAGE_08X) == ColabUsage(
+        balance=87.53, usage_rate=4.66, active_assignments=2
+    )
+    zero = "Current balance: 0.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"
+    assert parse_usage(zero) == ColabUsage(0.0, 0.0, 0)
+
+
+def test_list_sessions_and_usage_survive_update_banner(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = FakeProc(stdout=UPDATE_BANNER + SESSIONS_08X, code=0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    sessions = ColabCLI(account_name="second").list_sessions()
+    assert [session.account for session in sessions] == ["second"] * 5
+    proc = FakeProc(stdout=UPDATE_BANNER + USAGE_08X, code=0)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    assert ColabCLI().get_usage().balance == 87.53
+
+
+def test_empty_fleet_banner_from_0_8_is_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    banner = (
+        "[colab] A new version of Colab CLI is available: 0.9.0 (current: 0.8.0)\n"
+        "[colab] Run 'uv tool upgrade google-colab-cli' to update.\n"
+        "\n"
+        "[colab] No active sessions found on server.\n"
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProc(stdout=banner))
+    assert ColabCLI().list_sessions() == []
+
+
+def test_cli_0_8_command_line_and_error_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return FakeProc(stdout="ready", code=0)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    cli = ColabCLI(config_path="/tmp/stores/second/sessions.json")
+    cli.create_session("cml-colab-v5e1-a1b2c3", "V5E1")
+    cmd = seen["cmd"]
+    assert cmd[0] == "colab"
+    assert cmd[1:3] == ["--config", "/tmp/stores/second/sessions.json"]  # session state file
+    assert cmd[3] == "--auth=adc"
+    assert cmd[4:] == ["new", "-s", "cml-colab-v5e1-a1b2c3", "--tpu", "V5E1"]
+    env = seen["env"]
+    assert env["COLAB_CLI_ASSIGN_RETRIES"] == "0"  # type: ignore[index]
+    assert env["COLAB_CLI_REQUEST_TIMEOUT"] == "300"  # type: ignore[index]
+
+    # 0.8.x raises for an unsupported accelerator; that is a command error,
+    # not a capacity failure, so no fallback tier is tried.
+    proc = FakeProc(
+        stderr="Invalid value for '--gpu': unsupported value 'K80'."
+        " Supported: T4, L4, G4, H100, A100.",
+        code=2,
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: proc)
+    with pytest.raises(ColabCommandError, match="unsupported value"):
+        ColabCLI().create_session("cml-colab-k80-a1b2c3", "K80")
+
+
+def test_unassign_script_matches_colab_cli_0_8_state_module() -> None:
+    import ast
+    import inspect
+    import textwrap
+
+    source = textwrap.dedent(inspect.getsource(ColabCLI.unassign_endpoint))
+    command = next(
+        node.value
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and "state.client.unassign" in node.value
+    )
+    # google-colab-cli 0.8.x keeps the singleton in colab_cli.common and the
+    # session state file plus auth strategy on it as plain attributes.
+    assert "from colab_cli.common import state" in command
+    assert "state.auth_provider = sys.argv[1]" in command
+    assert "state.config_path = sys.argv[3]" in command
+    assert command.rstrip().endswith("state.client.unassign(sys.argv[2])")
+
+
+def test_dockerfile_pins_google_colab_cli_to_the_tested_line() -> None:
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    assert 'uv tool install "google-colab-cli>=0.8.0,<0.9.0"' in dockerfile

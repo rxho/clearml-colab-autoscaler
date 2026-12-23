@@ -8,7 +8,9 @@ ENV HOME=/root \
     PATH="/opt/venv/bin:/usr/local/bin:${PATH}" \
     PYTHONUNBUFFERED=1
 
-RUN uv tool install google-colab-cli && command -v colab >/dev/null
+# Pinned to the 0.8.x line: the session/usage output format and the
+# `colab_cli.common.state` layout are covered by contract tests.
+RUN uv tool install "google-colab-cli>=0.8.0,<0.9.0" && command -v colab >/dev/null
 
 WORKDIR /app
 
