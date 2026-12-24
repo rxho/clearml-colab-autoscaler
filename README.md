@@ -8,6 +8,8 @@
 [![License](https://img.shields.io/github/license/rxho/clearml-colab-autoscaler)](LICENSE)
 [![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-526CFE?logo=materialformkdocs&logoColor=white)](https://rxho.github.io/clearml-colab-autoscaler/)
 
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+
 **Turn Google Colab Pro+ GPUs & TPUs (across one or many accounts) into an automated, cost-aware ClearML compute pool — working seamlessly alongside your free/local GPUs.**
 
 `clearml-colab-autoscaler` is a ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin plus a sidecar that reconciles ClearML queue demand with a capped pool of Colab runtimes. It allocates through [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab --auth=adc`), lets your free local workers take tasks first, and never touches a Colab session it did not create.
@@ -190,6 +192,8 @@ scaler:
 Guide: [Observability](https://rxho.github.io/clearml-colab-autoscaler/guides/observability/).
 
 ## Documentation and examples
+
+The documentation site is also available in Simplified Chinese at `/zh/`.
 
 | Document | Contents |
 | --- | --- |
