@@ -34,6 +34,7 @@ DESCRIPTIONS: dict[str, str] = {
     "clearml.docker_image": "Docker image passed to `clearml-agent`; empty uses the agent default.",
     "clearml.tags": "Comma-separated task tags the Colab agents accept.",
     "colab.bin": "`google-colab-cli` executable.",
+    "colab.colab_bin": "Alias for `bin`.",
     "colab.auth_mode": "Auth mode passed as `colab --auth=<mode>`.",
     "colab.accounts": "Optional account list; omit for single-account behavior.",
     "colab.session_prefix": "Session name prefix. `spin_down` refuses anything else.",
@@ -164,6 +165,7 @@ DESCRIPTIONS_ZH: dict[str, str] = {
     "clearml.docker_image": "传给 `clearml-agent` 的 Docker 镜像；留空用 agent 默认值。",
     "clearml.tags": "Colab agent 接受的任务标签，逗号分隔。",
     "colab.bin": "`google-colab-cli` 可执行文件。",
+    "colab.colab_bin": "`bin` 的兼容别名。",
     "colab.auth_mode": "以 `colab --auth=<mode>` 传入的认证方式。",
     "colab.accounts": "可选的账号列表；省略即单账号模式。",
     "colab.session_prefix": "会话名前缀，`spin_down` 拒绝停止其他前缀的会话。",
@@ -294,6 +296,12 @@ TEXT_ZH = {
     ],
     "header": "| 字段 | 类型 | 默认值 | 环境变量 | 说明 |",
     "see_below": "见下文。",
+    "queues_title": "### 队列命名",
+    "queues_note": (
+        "默认值 `['colab-p0', 'colab-p1', 'colab-p2']` 仅为兼容旧部署而保留。"
+        "新部署应按 `config.example.yaml` 配置分层队列"
+        "（`gpu-high-*`、`gpu-mid-*`、`gpu-low-*`、`tpu-*`）。"
+    ),
     "or": " 或 ",
     "accounts_title": "### `colab.accounts` 条目",
     "accounts_header": "| 字段 | 类型与默认值 | 说明 |",
@@ -342,6 +350,12 @@ TEXT_EN = {
     ],
     "header": "| Key | Type | Default | Env | Description |",
     "see_below": " See below.",
+    "queues_title": "### Queue names",
+    "queues_note": (
+        "The default `['colab-p0', 'colab-p1', 'colab-p2']` is kept for compatibility "
+        "with older deployments. New deployments should configure tiered queues "
+        "(`gpu-high-*`, `gpu-mid-*`, `gpu-low-*`, `tpu-*`) as shown in `config.example.yaml`."
+    ),
     "or": " or ",
     "accounts_title": "### `colab.accounts` entries",
     "accounts_header": "| Key | Type and default | Description |",
@@ -386,6 +400,8 @@ def render(lang: str = "en") -> str:
                 f"{description} |"
             )
         lines.append("")
+        if section == "scaler":
+            lines += [text["queues_title"], "", text["queues_note"], ""]
         if section == "colab":
             lines += [
                 text["accounts_title"],

@@ -364,7 +364,7 @@ def test_trilingual_readmes_are_consistent() -> None:
             assert needle in text, f"{lang}: {needle}"
     disclaimers = {
         "en": "not affiliated with or endorsed by Google or ClearML",
-        "zh": "没有关联",
+        "zh": "无隶属或官方合作关系",
         "ja": "MIT ライセンスの独立した",
     }
     for lang, needle in disclaimers.items():
@@ -384,9 +384,10 @@ def test_trilingual_readmes_are_consistent() -> None:
     # Every row of the Chinese docs table stays on the Chinese site.
     assert f"{site}zh/architecture/" in texts["zh"]
     assert "](docs/architecture.md)" not in texts["zh"]
-    assert f"{site}zh/" not in texts["en"]
-    # Japanese keeps the English site and points readers to the Chinese one.
-    assert "/zh/" in texts["ja"]
+    # Every README links the live architecture page and names the Chinese site.
+    assert f"{site}architecture/" in texts["en"] and f"{site}architecture/" in texts["ja"]
+    assert f"{site}zh/" in texts["en"] and "/zh/" in texts["ja"]
+    assert "](docs/architecture.md)" not in texts["en"] + texts["ja"]
     assert "README.zh-CN.md" not in texts["en"].split(switchers["en"])[0]
     for lang in ("zh", "ja"):
         assert CJK.search(texts[lang])
@@ -440,3 +441,103 @@ def test_docs_workflow_builds_strictly_and_gates_the_deploy() -> None:
     )
     assert gate in workflow
     assert "site/" in (ROOT / ".gitignore").read_text(encoding="utf-8")
+
+
+# Phrases that read as machine translation or marketing copy; none may return.
+ZH_SLOP = re.compile(
+    "调谐|调和|血脉|触碰|无缝协同|感知成本|认可或背书|白白消耗|公开的 worker URL"
+    "|不依赖 gcloud 登录|旨在|致力于|赋能|无缝|轻松"
+)
+# Metric names such as GPU_UNDERUTILIZED are code, so match whole words only.
+EN_SLOP = re.compile(
+    r"\bseamless\b|production-grade|open-source-ready|\bflagship\b|cutting-edge"
+    r"|\beffortless\b|It is worth noting|In summary|\bleverage\b|\butilize\b",
+    re.IGNORECASE,
+)
+LOCALIZED_PATHS = [
+    *(DOCS_DIR.rglob("*.zh.md")),
+    ROOT / "README.zh-CN.md",
+    ROOT / "README.ja.md",
+]
+HYPE_FREE_PATHS = [*(DOCS_DIR.rglob("*.md")), *(ROOT.glob("README*.md"))]
+
+
+@pytest.mark.parametrize("path", LOCALIZED_PATHS, ids=lambda path: str(path.relative_to(ROOT)))
+def test_chinese_prose_has_no_translationese(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    hits = sorted({match.group(0) for match in ZH_SLOP.finditer(text)})
+    # `configuration.zh.md` is rendered from the generator; the generator is
+    # covered by its own test, so the prose there counts through the page.
+    assert hits == [], f"{path.relative_to(ROOT)}: {hits}"
+
+
+@pytest.mark.parametrize("path", HYPE_FREE_PATHS, ids=lambda path: str(path.relative_to(ROOT)))
+def test_docs_avoid_hype_words(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    hits = sorted({match.group(0).lower() for match in EN_SLOP.finditer(text)})
+    assert hits == [], f"{path.relative_to(ROOT)}: {hits}"
+
+
+def test_config_generator_chinese_prose_has_no_translationese() -> None:
+    source = (ROOT / "scripts" / "gen_config_docs.py").read_text(encoding="utf-8")
+    assert not ZH_SLOP.search(source)
+
+
+def test_readmes_point_at_a_compose_service_before_compose_up() -> None:
+    """Nobody should meet `no such service: colab-autoscaler` on step 4."""
+    for name in ("README.md", "README.zh-CN.md", "README.ja.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        step = text[text.index("### 4.") :]
+        step = step[: step.index("```bash")]
+        assert "deploy/compose.colab-scaler.yaml" in step, name
+        assert "examples/docker-compose-stack/" in step, name
+    for name in ("quickstart.md", "quickstart.zh.md"):
+        assert "deploy/compose.colab-scaler.yaml" in (
+            DOCS_DIR / "getting-started" / name
+        ).read_text(encoding="utf-8"), name
+
+
+def test_architecture_page_is_a_timeless_reference() -> None:
+    for name in ("architecture.md", "architecture.zh.md"):
+        text = (DOCS_DIR / name).read_text(encoding="utf-8")
+        lines = text.splitlines()
+        assert 120 <= len(lines) <= 200, (name, len(lines))
+        # No version diary, no imperative spec language, no stale queue names.
+        assert not re.search(r"^#+ .*\(v\d", text, re.MULTILINE), name
+        assert "colab-p0" not in text and "ENABLE_GITHUB_PAGES" not in text, name
+        assert "! " not in text.replace("`", ""), name
+        # The module tree lists each file exactly once.
+        start = text.index("src/clearml_colab_autoscaler/")
+        tree = text[text.rindex("```text", 0, start) : text.index("```", start)]
+        entries = re.findall(r"[├└]── (\S+\.py)", tree)
+        assert len(entries) == len(set(entries)) and "__init__.py" in entries, name
+        assert sorted(entries) == sorted(
+            path.name for path in (ROOT / "src" / "clearml_colab_autoscaler").glob("*.py")
+        ), name
+
+
+def test_chinese_nav_labels_match_page_titles() -> None:
+    site = _site()
+    i18n = next(p["i18n"] for p in site["plugins"] if isinstance(p, dict) and "i18n" in p)
+    titles = {
+        language["locale"]: language.get("nav_translations", {}) for language in i18n["languages"]
+    }
+    # `Home` keeps the product name as its H1, as the English page does.
+    pages = {
+        "Getting started": "getting-started/index",
+        "Quickstart": "getting-started/quickstart",
+        "Guides": "guides/index",
+        "Multi-account pool": "guides/multi-account",
+        "Native TPU": "guides/tpu",
+        "GPU upgrade": "guides/gpu-upgrade",
+        "Datasets": "guides/datasets",
+        "Observability": "guides/observability",
+        "Reference": "reference/index",
+        "Configuration": "reference/configuration",
+        "CLI": "reference/cli",
+        "Troubleshooting": "reference/troubleshooting",
+        "Architecture": "architecture",
+    }
+    for nav_title, page in pages.items():
+        h1 = (DOCS_DIR / f"{page}.zh.md").read_text(encoding="utf-8").splitlines()[0]
+        assert h1 == f"# {titles['zh'][nav_title]}", (nav_title, h1)
