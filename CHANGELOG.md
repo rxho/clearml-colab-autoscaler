@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-24
+
+### Fixed
+
+- A multi-account pool no longer reports a false balance of `0.00 CU` when one
+  account's `colab usage` call fails while another answers. The failed
+  account's reading from the last 30 minutes (or `3 x monitor_interval_seconds`,
+  whichever is larger) is carried forward. When an account has neither a fresh
+  reading nor a fresh cached one, the combined total is skipped and the last
+  known total is kept, so the monitor, `/metrics`, `BALANCE_LOW`, and the
+  `min_cu_balance` fuses never see a collapsed figure.
+
+### Added
+
+- `auth login` prints a reminder to open Colab once in a browser with a
+  brand-new account, to accept the Terms of Service before the first runtime
+  allocation.
+
+### Docs
+
+- A field note on the two causes of HTTP 502 on Colab allocations: a new
+  account that has not accepted the Terms of Service, and a TPU capacity
+  timeout at about 240 seconds.
+
 ## [0.9.1] - 2026-12-23
 
 ### Changed
@@ -227,7 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ClearML `CloudDriver` plugin for Colab and a multi-priority Colab GPU pool
   autoscaler with keepalive, idle scale-down, and redaction of secrets.
 
-[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.7.0...v0.8.0
