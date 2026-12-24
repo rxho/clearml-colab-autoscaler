@@ -40,7 +40,7 @@ Cloudflare's free plan caps a single **request body** at 100 MB. The cap applies
 - Set ClearML `output_uri` to an S3, R2, or GCS location so artifacts and models upload to object storage directly and never cross the tunnel.
 - Raise the limit on a paid plan, or serve the files host from a different proxy. See [Quickstart](../getting-started/quickstart.md#2-public-worker-urls).
 
-Separately, for fast dataset hydration prefer the cache's parallel range downloads (`data_cache.enable_prefetch`, `data_cache.connections`): they speed up fetching large datasets and are not a workaround for the upload limit.
+Separately, for fast dataset hydration prefer the cache's parallel range downloads (`data_cache.enable_prefetch`, `data_cache.connections`): they make fetching large datasets faster and do not work around the upload limit.
 
 ## Zombie dequeue after a stop
 

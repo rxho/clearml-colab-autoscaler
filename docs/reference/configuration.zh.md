@@ -39,7 +39,7 @@
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
 | --- | --- | --- | --- | --- |
 | `bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | `google-colab-cli` 可执行文件。 |
-| `colab_bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | `google-colab-cli` 可执行文件。 |
+| `colab_bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | `bin` 的兼容别名。 |
 | `auth_mode` | str | `'adc'` | `COLAB_SCALER_AUTH_MODE` | 以 `colab --auth=<mode>` 传入的认证方式。 |
 | `accounts` | list[account] | `[]` | `COLAB_SCALER_ACCOUNTS` | 可选的账号列表；省略即单账号模式。见下文。 |
 | `session_prefix` | str | `'cml-colab-'` | `COLAB_SCALER_SESSION_PREFIX` | 会话名前缀，`spin_down` 拒绝停止其他前缀的会话。 |
@@ -124,6 +124,10 @@
 | `webhook_timeout_seconds` | float | `10.0` | `COLAB_SCALER_WEBHOOK_TIMEOUT_SECONDS` | 单次 webhook 投递的 HTTP 超时。 |
 | `monitor_forward_logs` | bool | `True` | `COLAB_SCALER_MONITOR_FORWARD_LOGS` | 把脱敏后的告警与生命周期事件转发到监控任务控制台。 |
 | `state_dir` | str | `'/var/lib/clearml-colab-autoscaler'` | `COLAB_SCALER_STATE_DIR` | `state.json` 与各账号 CLI 会话存储所在的目录。 |
+
+### 队列命名
+
+默认值 `['colab-p0', 'colab-p1', 'colab-p2']` 仅为兼容旧部署而保留。新部署应按 `config.example.yaml` 配置分层队列（`gpu-high-*`、`gpu-mid-*`、`gpu-low-*`、`tpu-*`）。
 
 ## `data_cache`
 

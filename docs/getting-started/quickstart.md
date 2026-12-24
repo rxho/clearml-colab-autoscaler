@@ -126,6 +126,8 @@ services:
     networks: [backend]
 ```
 
+Paste the `colab-autoscaler` service from `deploy/compose.colab-scaler.yaml` into your ClearML `compose.yaml`, or use the reference stack under `examples/docker-compose-stack/`.
+
 ```bash
 # decide once without creating or stopping anything
 docker compose run --rm colab-autoscaler --config /config/config.yaml --dry-run --once

@@ -1,10 +1,10 @@
-# 可观测性
+# 监控与告警
 
-分为三层，要么默认开启，要么按需启用，且都不需要额外依赖：一个长驻的 ClearML 任务用于绘图，一个 HTTP 端点提供 `/healthz` 和 Prometheus `/metrics`，以及用于推送需要人工介入事件的聊天 webhook。
+分为三层，要么默认开启，要么按需启用，都不需要额外依赖：一个常驻的 ClearML 任务用于绘图，一个 HTTP 端点提供 `/healthz` 和 Prometheus `/metrics`，以及用于推送需要人工介入事件的聊天 webhook。
 
 ## ClearML 资源池监控
 
-启用 `enable_monitor: true`（默认）后，scaler 每隔 `monitor_interval_seconds`（默认 300）查询一次 `colab usage` 和 ClearML API，并将一份快照发布到单个任务，即 `monitor_project` / `monitor_task_name`（`DevOps` / `Colab Pool Monitor`）。它从不调用 `Task.init()`：任务通过原生 API 查找或创建，标量和日志记录经由 `events.add_batch` 写入，上传失败时会清除缓存的 id，以便重建任务。
+启用 `enable_monitor: true`（默认）后，scaler 每隔 `monitor_interval_seconds`（默认 300）查询一次 `colab usage` 和 ClearML API，并将一份快照发布到单个任务，即 `monitor_project` / `monitor_task_name`（`DevOps` / `Colab Pool Monitor`）。它从不调用 `Task.init()`：任务通过原生 API 查找或创建，标量和日志通过 `events.add_batch` 写入，上传失败时会清除缓存的 id，以便重建任务。
 
 | 图表 | 序列 |
 | --- | --- |
@@ -22,12 +22,12 @@ TPU 没有 NVML，因此只会出现在 CU 速率中。
 
 ### 告警
 
-以下三种诊断会以 Python warning、监控任务上的 `log` 事件以及 `state.json` 中的 `telemetry.alerts` 三种形式上报。它们绝不会停止会话。
+以下三种诊断会以 Python warning、监控任务上的 `log` 事件以及 `state.json` 中的 `telemetry.alerts` 三种形式上报。它们只做上报，不会停止任何会话。
 
 | 类型 | 含义 |
 | --- | --- |
 | `WARM_GPU_IDLE_SCHEDULING_FAULT` | keep-warm GPU 空闲超过 `warm_idle_alert_minutes`，而其队列中仍有待处理任务 |
-| `WARM_GPU_IDLE_DEMAND_DROUGHT` | 空闲且所有监听队列为空：白白消耗 `idle_burn` CU/hr |
+| `WARM_GPU_IDLE_DEMAND_DROUGHT` | 空闲且所有监听队列为空：空转耗费 `idle_burn` CU/hr |
 | `GPU_UNDERUTILIZED` | 忙碌 worker 的利用率低于 `underutil_gpu_pct`，并且（存在 TDP 参考值时）功率低于 `underutil_power_pct`，持续 `underutil_alert_minutes` |
 
 ### 脱敏日志转发
@@ -53,11 +53,11 @@ scaler:
 {"status": "ok", "version": "0.9.2", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
 ```
 
-Docker 镜像开箱即启用了这些端点：`COLAB_SCALER_METRICS_PORT=9108` 和 `COLAB_SCALER_METRICS_BIND=127.0.0.1` 是镜像默认值，因此其 `HEALTHCHECK` 会每 30 秒通过回环地址调用一次 `/healthz`，无需额外配置，容器外部也访问不到任何内容。设置 `COLAB_SCALER_METRICS_PORT=0` 可同时关闭服务和健康探测。在 `--once` 或 `--dry-run` 下不会启动该服务。
+Docker 镜像默认开启了这些端点：`COLAB_SCALER_METRICS_PORT=9108` 和 `COLAB_SCALER_METRICS_BIND=127.0.0.1` 是镜像默认值，所以镜像的 `HEALTHCHECK` 会每 30 秒通过回环地址调用一次 `/healthz`，不需要额外配置，容器外也访问不到。设置 `COLAB_SCALER_METRICS_PORT=0` 可同时关闭服务和健康探测。在 `--once` 或 `--dry-run` 下不会启动该服务。
 
 ## `/metrics`
 
-同一端口上以 Prometheus 文本格式提供。所有数值均来自 tick 已经获取的数据，不会重复抓取。
+同一端口上以 Prometheus 文本格式提供。所有数值都来自 tick 已经拿到的数据，不会重复抓取。
 
 | 指标 | 类型 | 标签 |
 | --- | --- | --- |
@@ -159,4 +159,4 @@ scaler:
 
 ### 密钥脱敏
 
-webhook URL 本身就是凭据。它会在加载时注册为密钥，因此绝不会出现在日志行中；所有摘要、详情和错误文本都会经过 `redact`，与投递相关的日志只显示 origin（`https://hooks.example.com/REDACTED`）。webhook 失败只会产生一条 warning，绝不会抛入 reconcile 循环。投递是同步的：端点响应慢时，一次 tick 最多可能被阻塞 `webhook_timeout_seconds`。
+webhook URL 本身就是凭据。它会在加载时注册为密钥，所以不会出现在日志行中；所有摘要、详情和错误文本都会经过 `redact`，与投递相关的日志只显示 origin（`https://hooks.example.com/REDACTED`）。webhook 失败只会产生一条 warning，不会把异常抛进 reconcile 循环。投递是同步的：端点响应慢时，一次 tick 最多可能被阻塞 `webhook_timeout_seconds`。

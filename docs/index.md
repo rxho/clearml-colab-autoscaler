@@ -1,8 +1,8 @@
 # clearml-colab-autoscaler
 
-**Turn Google Colab Pro+ GPUs and TPUs, across one or many accounts, into an automated, cost-aware ClearML compute pool that works alongside your free local GPUs.**
+**Use Google Colab Pro+ GPUs and TPUs as an on-demand ClearML compute pool. Free local GPUs take tasks first; Colab scales in only when queues back up.**
 
-`clearml-colab-autoscaler` is a ClearML `CloudDriver` plugin plus a sidecar that reconciles ClearML queue demand with a capped pool of Colab runtimes. It allocates with `google-colab-cli`, lets resident workers take tasks first, and never stops a Colab session it did not create.
+`clearml-colab-autoscaler` is a ClearML `CloudDriver` plugin plus a sidecar. The sidecar watches your ClearML queues and scales a capped pool of Colab runtimes on demand. It allocates with `google-colab-cli`, lets resident workers take tasks first, and never stops a Colab session it did not create.
 
 [Get started in 5 minutes](getting-started/quickstart.md){ .md-button .md-button--primary }
 [Configuration reference](reference/configuration.md){ .md-button }
@@ -59,9 +59,9 @@ The scaler on the LAN dials `http://apiserver:8008`. Colab VMs are on the public
 | --- | --- |
 | Multi-account Colab pool with `highest_balance`, `priority`, or `round_robin` selection and 412/503 failover | [Multi-account](guides/multi-account.md) |
 | Native Colab TPU v5e / v6e queues, strictly isolated from GPU queues | [TPU](guides/tpu.md) |
-| Acquire-first `T4` to `L4` upgrade with no `tasks.reset` | [GPU upgrade](guides/gpu-upgrade.md) |
+| Acquire-first `T4` to `L4` upgrade with no `tasks.reset` | [Lossless GPU upgrade](guides/gpu-upgrade.md) |
 | Two-call dataset hydration with a zero-dup cache | [Datasets](guides/datasets.md) |
-| ClearML monitor task, Prometheus `/metrics`, `/healthz`, chat webhooks | [Observability](guides/observability.md) |
+| ClearML monitor task, Prometheus `/metrics`, `/healthz`, chat webhooks | [Monitoring and alerts](guides/observability.md) |
 | Rotating Jupyter keepalive, ghost-worker recovery, per-lineage recovery cap | [Architecture](architecture.md) |
 | `auth login`, `init-queues`, `doctor`, `status` | [CLI reference](reference/cli.md) |
 

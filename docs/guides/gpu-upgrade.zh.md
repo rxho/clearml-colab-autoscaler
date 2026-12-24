@@ -1,11 +1,11 @@
-# GPU 无损升级
+# GPU 无损升配
 
-启用 `enable_gpu_upgrade: true` 后，带有 `migratable` 标签、运行在 `T4` 上的任务会被迁移到 `L4`（或常驻 GPU），既不丢失 checkpoint 历史，也绝不调用 `tasks.reset`。
+启用 `enable_gpu_upgrade: true` 后，带有 `migratable` 标签、运行在 `T4` 上的任务会被迁移到 `L4`（或常驻 GPU），不丢 checkpoint 历史，也不调用 `tasks.reset`。
 
 ## 流程：先获取再迁移
 
 1. **探测。** 每隔 `upgrade_probe_interval_seconds`（默认 900），且仅在运行满 `upgrade_min_runtime_seconds`（默认 120）之后，scaler 会查找在 `upgrade_from_tiers` worker 上运行、带有 `upgrade_tag` 标签的运行中任务。
-2. **获取。** 先分配 `upgrade_to_tiers` 中的新运行时，*然后*才动源任务。没有可用容量时，什么都不做。
+2. **获取。** 先分配 `upgrade_to_tiers` 中的新运行时，*然后*才动源任务。没有可用容量时，scaler 什么也不做。
 3. **停止源任务。** 停止源任务后，scaler 最多等待 `upgrade_stop_grace_seconds`（默认 240），让其 worker 释放该任务，以便最后一次 checkpoint 上传完成。
 4. **克隆。** 任务是被克隆，而不是重置。克隆任务使用源任务原始的 pip 依赖（`requirements.org_pip`），而不是 agent 解析后的完整清单，因此新 agent 安装的是用户声明的版本。
 5. **入队。** 克隆任务进入 `upgrade_queue`（默认 `gpu-upgrade`），只有 `L4` 监听该队列。
@@ -35,7 +35,7 @@ with MigrationHelper(task) as migration:            # registers the abort callba
 
 ### 为什么中止回调很重要
 
-`clearml-agent` 停止任务的方式是请求 API 中止该任务，随后 agent 杀掉 worker 进程。它不会先发送 `SIGTERM`。如果不调用 `task.register_abort_callback(...)`，进程会在大 checkpoint 上传完成前就被杀掉。`MigrationHelper` 在进入上下文管理器时注册该回调：`_on_abort` 在 agent 的线程上运行，置位停止标志，并阻塞到 `upload_checkpoint` 完成或 `abort_timeout_seconds` 超时为止。
+`clearml-agent` 停止任务的方式是请求 API 中止该任务，随后 agent 杀掉 worker 进程。它不会先发送 `SIGTERM`。如果不调用 `task.register_abort_callback(...)`，进程会在大 checkpoint 上传完成前就被杀掉。`MigrationHelper` 在进入上下文管理器时注册该回调：`_on_abort` 在 agent 的线程上运行，置位停止标志，然后一直阻塞到 `upload_checkpoint` 完成或 `abort_timeout_seconds` 超时。
 
 因此训练循环只需做三件事：
 

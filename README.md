@@ -10,9 +10,9 @@
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-**Turn Google Colab Pro+ GPUs & TPUs (across one or many accounts) into an automated, cost-aware ClearML compute pool — working seamlessly alongside your free/local GPUs.**
+**Use Google Colab Pro+ GPUs and TPUs as an on-demand ClearML compute pool. Free local GPUs take tasks first; Colab scales in only when queues back up.**
 
-`clearml-colab-autoscaler` is a ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin plus a sidecar that reconciles ClearML queue demand with a capped pool of Colab runtimes. It allocates through [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab --auth=adc`), lets your free local workers take tasks first, and never touches a Colab session it did not create.
+`clearml-colab-autoscaler` watches your ClearML queues and scales a capped pool of Colab runtimes on demand. It is a ClearML [`CloudDriver`](https://github.com/clearml/clearml) plugin plus a sidecar that allocates through [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) (`colab --auth=adc`), lets your free local workers take tasks first, and never stops a Colab session it did not create.
 
 ## Architecture
 
@@ -114,6 +114,8 @@ clearml-colab-autoscaler doctor --config ./config/config.yaml
 
 ### 4. Start the sidecar and inspect
 
+Paste the `colab-autoscaler` service from `deploy/compose.colab-scaler.yaml` into your ClearML `compose.yaml` first, or use the reference stack under `examples/docker-compose-stack/`.
+
 ```bash
 docker compose up -d colab-autoscaler
 clearml-colab-autoscaler status --config ./config/config.yaml
@@ -193,7 +195,7 @@ Guide: [Observability](https://rxho.github.io/clearml-colab-autoscaler/guides/ob
 
 ## Documentation and examples
 
-The documentation site is also available in Simplified Chinese at `/zh/`.
+The docs site is also available in [Simplified Chinese](https://rxho.github.io/clearml-colab-autoscaler/zh/).
 
 | Document | Contents |
 | --- | --- |
@@ -207,7 +209,7 @@ The documentation site is also available in Simplified Chinese at `/zh/`.
 | [Configuration reference](https://rxho.github.io/clearml-colab-autoscaler/reference/configuration/) | Every YAML field and env override |
 | [CLI reference](https://rxho.github.io/clearml-colab-autoscaler/reference/cli/) | `clearml-colab-autoscaler` and `clearml-colab-prefetch` |
 | [Troubleshooting](https://rxho.github.io/clearml-colab-autoscaler/reference/troubleshooting/) | 412, 503, TPU timeouts, ghost workers |
-| [Architecture](docs/architecture.md) | Module layout and design notes |
+| [Architecture](https://rxho.github.io/clearml-colab-autoscaler/architecture/) | Topology, one tick, safety invariants, module layout |
 
 | Example | Shows |
 | --- | --- |

@@ -72,7 +72,7 @@ Create, bootstrap, keepalive, stop, and orphan cleanup are always routed to the 
 | `max_l4` on an account, else `colab.max_account_l4` (default 2) | Every active L4 session on the account, including unmanaged ones such as `manual-*` |
 | `max_tpu` on an account, else `colab.max_account_tpu` (default 1) | Every active TPU session on the account |
 
-Each account holds one GPU slot and one TPU slot, so a GPU runtime and a TPU runtime can run at the same time.
+`max_l4` and `max_tpu` are per-account safety caps that you control. The concurrency an account gets depends on its Colab subscription tier and live capacity; in practice GPU and TPU quotas are independent, so a GPU runtime and a TPU runtime can run at the same time.
 
 ## Failover
 

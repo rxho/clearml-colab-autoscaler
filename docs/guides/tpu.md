@@ -1,6 +1,6 @@
 # Native Colab TPU
 
-Colab TPU v5e and v6e runtimes are first-class tiers: `V5E1` and `V6E1`. They get their own queues, their own worker-id resource, their own caps, and they never share a queue with a GPU tier.
+Colab TPU v5e and v6e runtimes are the tiers `V5E1` and `V6E1`. TPU tiers have their own queues and caps and their own worker-id resource, and they never share a queue with a GPU tier.
 
 ## Queues
 
@@ -26,7 +26,7 @@ scaler:
 3. Worker id `cml-colab:tpu:V5E1:<session>`: `tpu_resource_name` replaces the `gpu` label.
 4. `max_account_tpu` (default 1) counts every active TPU session on the account.
 
-TPU tiers never take `--high-mem` and, having no NVIDIA NVML, never appear in the GPU utilization or power series.
+TPU tiers never take `--high-mem` and have no NVIDIA NVML, so they never appear in the GPU utilization or power series.
 
 ## Field notes: Colab TPU v5e with TorchTPU
 
@@ -69,4 +69,4 @@ Two causes seen in production:
 1. **A brand-new Colab account never opened Colab in a browser.** Until `https://colab.research.google.com/` has been opened once with that account and the Terms of Service accepted, the first allocation fails with `502`. `auth login` prints a reminder; do it once per new account.
 2. **Backend TPU capacity timeout at about 240 seconds.** GPU tiers may allocate in seconds while TPU pools time out at Colab's frontend gateway: `V6E1` in general, and `V5E1` during peak US hours.
 
-Use `V5E1` as the primary reliable TPU tier. If 502 persists, verify the account is activated with a quick GPU probe (allocate a `T4` once), then retry the TPU.
+Use `V5E1` as the primary TPU tier; it is the one that allocates reliably. If 502 persists, verify the account is activated with a quick GPU probe (allocate a `T4` once), then retry the TPU.

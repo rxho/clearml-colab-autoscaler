@@ -1,4 +1,4 @@
-# 多账号资源池
+# 多账号算力池
 
 单个 scaler 统一调度所有已配置的 Google 账号，因此不会重复开机，某个账号余额耗尽也不会卡住队列。省略 `colab.accounts` 则保持单账号行为不变。
 
@@ -22,7 +22,7 @@ scaler:
 ```
 
 - `name` 必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`。
-- `credentials_file` 会作为该账号 CLI 调用的 `GOOGLE_APPLICATION_CREDENTIALS` 导出。两个启用的账号绝不能共用同一个凭据文件。
+- `credentials_file` 会作为该账号 CLI 调用的 `GOOGLE_APPLICATION_CREDENTIALS` 导出。两个启用的账号不能共用同一个凭据文件。
 - `COLAB_SCALER_ACCOUNTS` 接受相同列表的 JSON 形式。
 
 ### 同目录挂载多个 JSON
@@ -48,7 +48,7 @@ volumes:
 <state_dir>/accounts/<name>/sessions.json
 ```
 
-可在账号上设置 `config_path` 覆盖该路径。启用的账号同样绝不能共用会话存储，否则 `validate()` 会拒绝该配置。
+可在账号上设置 `config_path` 覆盖该路径。启用的账号同样不能共用会话存储，否则 `validate()` 会拒绝该配置。
 
 ## 选择账号：`account_selection_policy`
 
@@ -58,7 +58,7 @@ volumes:
 | `priority` | `priority` 值最小者优先；相同时取活跃会话较少的账号，再按配置顺序 |
 | `round_robin` | 在各账号间轮询 |
 
-无论采用哪种策略，创建、bootstrap、keepalive、停止和孤儿清理始终路由到拥有该会话的账号。
+无论采用哪种策略，创建、bootstrap、keepalive、停止和孤儿清理始终发给该会话所属的账号。
 
 ## 成本熔断
 
@@ -72,7 +72,7 @@ volumes:
 | 账号上的 `max_l4`，否则取 `colab.max_account_l4`（默认 2） | 该账号上所有活跃的 L4 会话，包括 `manual-*` 等非托管会话 |
 | 账号上的 `max_tpu`，否则取 `colab.max_account_tpu`（默认 1） | 该账号上所有活跃的 TPU 会话 |
 
-每个账号各持有一个 GPU 槽位和一个 TPU 槽位，因此 GPU 运行时和 TPU 运行时可以同时运行。
+`max_l4` 和 `max_tpu` 是由你控制的单账号安全上限，实际并发数取决于 Colab 订阅档位和当时的可用容量。实际使用中账号的 GPU 配额和 TPU 配额相互独立，因此一个 GPU 运行时和一个 TPU 运行时可以同时运行。
 
 ## 故障转移
 
@@ -83,7 +83,7 @@ volumes:
 3. 尝试队列回退列表中的下一个层级，
 4. 全部失败后为该队列记录 `SPIN_UP_FAILED`。
 
-`G4` 分配失败绝不会冻结 `L4` 或 TPU 通道：每条通道独立退避，上限由 `max_alloc_backoff_seconds` 控制。
+`G4` 分配失败不会让 `L4` 或 TPU 通道跟着冷却：每条通道独立退避，上限由 `max_alloc_backoff_seconds` 控制。
 
 ## 验证
 

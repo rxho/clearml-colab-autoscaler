@@ -39,7 +39,7 @@ An environment value always wins over the YAML file.
 | Key | Type | Default | Env | Description |
 | --- | --- | --- | --- | --- |
 | `bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | `google-colab-cli` executable. |
-| `colab_bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | `google-colab-cli` executable. |
+| `colab_bin` | str | `'colab'` | `COLAB_SCALER_COLAB_BIN` | Alias for `bin`. |
 | `auth_mode` | str | `'adc'` | `COLAB_SCALER_AUTH_MODE` | Auth mode passed as `colab --auth=<mode>`. |
 | `accounts` | list[account] | `[]` | `COLAB_SCALER_ACCOUNTS` | Optional account list; omit for single-account behavior. See below. |
 | `session_prefix` | str | `'cml-colab-'` | `COLAB_SCALER_SESSION_PREFIX` | Session name prefix. `spin_down` refuses anything else. |
@@ -124,6 +124,10 @@ An environment value always wins over the YAML file.
 | `webhook_timeout_seconds` | float | `10.0` | `COLAB_SCALER_WEBHOOK_TIMEOUT_SECONDS` | HTTP timeout for one webhook delivery. |
 | `monitor_forward_logs` | bool | `True` | `COLAB_SCALER_MONITOR_FORWARD_LOGS` | Forward redacted warnings and events to the monitor console. |
 | `state_dir` | str | `'/var/lib/clearml-colab-autoscaler'` | `COLAB_SCALER_STATE_DIR` | Directory for `state.json` and per-account CLI session stores. |
+
+### Queue names
+
+The default `['colab-p0', 'colab-p1', 'colab-p2']` is kept for compatibility with older deployments. New deployments should configure tiered queues (`gpu-high-*`, `gpu-mid-*`, `gpu-low-*`, `tpu-*`) as shown in `config.example.yaml`.
 
 ## `data_cache`
 

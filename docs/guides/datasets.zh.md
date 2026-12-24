@@ -1,4 +1,4 @@
-# 两次调用搞定数据集
+# 数据集缓存
 
 创建任务时声明一次数据集，运行时再 hydrate。worker 侧的预取守护进程会在当前任务运行期间提前下载后续任务的数据集。
 
@@ -40,7 +40,7 @@ mounts = ensure_datasets(task)
 nohup nice -n 15 env ... clearml-colab-prefetch --queues <q0> <q1> ... --worker-id <id> --lookahead 3
 ```
 
-它会列出 worker 所监听队列中的等待任务，读取它们的 `datasets` 配置对象，并提前 hydrate 最多 `lookahead` 个任务的数据集。等任务自己调用 `ensure_datasets` 时，内容已在缓存中，挂载瞬间完成。
+它会列出 worker 所监听队列中的等待任务，读取它们的 `datasets` 配置对象，并提前 hydrate 最多 `lookahead` 个任务的数据集。等任务自己调用 `ensure_datasets` 时，内容已经在缓存里，挂载直接命中缓存。
 
 ## 常驻机器上零重复下载
 
@@ -61,7 +61,7 @@ CLEARML_DATA_LOCAL_MAP='{"corpus": "/mnt/datasets/corpus"}'   # or corpus=/mnt/d
 CLEARML_DATA_SEARCH_DIRS=/mnt/datasets:/data/existing
 ```
 
-匹配到的数据集会以**符号链接**方式挂载：零 HTTP 请求、零磁盘拷贝，并且 LRU 淘汰绝不会触碰被 `local_map` 或 `local_search_dirs` 引用的路径。
+匹配到的数据集会以**符号链接**方式挂载：不需要 HTTP 请求，也不拷贝磁盘，并且 LRU 淘汰不会动 `local_map` 或 `local_search_dirs` 引用的路径。
 
 ## 下载
 
@@ -76,7 +76,7 @@ CLEARML_DATA_SEARCH_DIRS=/mnt/datasets:/data/existing
 
 ## 安全的 LRU 淘汰
 
-缓存超过 `data_cache.max_cache_gb`（默认 0，即不限制），或下载需要腾出空间时，会淘汰最久未使用的数据集，并遵守一条规则：绝不删除正在被活跃进程使用的内容。
+缓存超过 `data_cache.max_cache_gb`（默认 0，即不限制），或下载需要腾出空间时，会淘汰最久未使用的数据集，唯一的限制是不删除正在被活跃进程使用的内容。
 
 - 每次 hydrate 都会在缓存根目录下写入一个 pin 文件 `<key>.<pid>.pin`；PID 已不存在的 pin 文件会被自动清理。
 - 淘汰会跳过被 pin 的 key、处于活跃锁下的 key，以及 `local_map` / `local_search_dirs` 可到达的所有内容。

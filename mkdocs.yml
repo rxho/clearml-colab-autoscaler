@@ -53,14 +53,14 @@ plugins:
           site_description: "面向 Google Colab GPU 与 TPU 的低成本 ClearML 算力池自动扩缩器"
           nav_translations:
             Home: 首页
-            Getting started: 快速开始
+            Getting started: 开始使用
             Quickstart: 快速上手
             Guides: 使用指南
             Multi-account pool: 多账号算力池
             Native TPU: 原生 TPU
-            GPU upgrade: 无损热升配
+            GPU upgrade: GPU 无损升配
             Datasets: 数据集缓存
-            Observability: 可观测性与告警
+            Observability: 监控与告警
             Reference: 参考手册
             Configuration: 配置参考
             CLI: 命令行
