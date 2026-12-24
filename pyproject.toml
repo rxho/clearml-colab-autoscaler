@@ -45,6 +45,7 @@ dev = [
 # plain `uv sync` stays lean.
 docs = [
     "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.2",
 ]
 
 [build-system]

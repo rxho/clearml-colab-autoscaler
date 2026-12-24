@@ -53,6 +53,7 @@ body explains why.
 - [ ] `CUDA_VISIBLE_DEVICES='' uv run pytest --cov=clearml_colab_autoscaler --cov-fail-under=85` passes
 - [ ] New behavior has a unit test; bug fixes have a regression test
 - [ ] `config.example.yaml` and the README describe any new setting
+- [ ] A new or changed docs page has its Simplified Chinese `.zh.md` sibling updated too (`tests/test_docs.py` enforces parity)
 - [ ] After adding a config field: `uv run python scripts/gen_config_docs.py`, then `uv run --group docs mkdocs build --strict`
 - [ ] `CHANGELOG.md` has an entry under `Unreleased`
 - [ ] `CUDA_VISIBLE_DEVICES='' uv run clearml-colab-autoscaler --help` still
