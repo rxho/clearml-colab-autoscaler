@@ -18,15 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reading nor a fresh cached one, the combined total is skipped and the last
   known total is kept, so the monitor, `/metrics`, `BALANCE_LOW`, and the
   `min_cu_balance` fuses never see a collapsed figure.
+- The same holds on a cold start, when no total exists yet: a per-account sum
+  is not treated as the pool total until every account has reported, so
+  `BALANCE_LOW` and the total `/metrics` series wait instead of showing `0`.
 
 ### Added
 
 - `auth login` prints a reminder to open Colab once in a browser with a
   brand-new account, to accept the Terms of Service before the first runtime
   allocation.
-
-### Docs
-
 - A field note on the two causes of HTTP 502 on Colab allocations: a new
   account that has not accepted the Terms of Service, and a TPU capacity
   timeout at about 240 seconds.
