@@ -52,6 +52,7 @@ from .redact import redact
 from .spinup import AsyncSpinUpMixin
 from .state import ScalerState as ScalerState
 from .upgrade import UpgradeMixin
+from .usage import UsageMixin
 from .webhooks import WebhookAlerter
 
 logger = logging.getLogger("clearml_colab_autoscaler.scaler")
@@ -60,7 +61,7 @@ PREEMPT_REASON = "Preempted by higher-priority queue"
 _HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 
 
-class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
+class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, UsageMixin):
     """Reconcile ClearML demand with a capped pool of managed Colab sessions."""
 
     # Declared so the mixins in recovery, upgrade, and spin-up can be checked
@@ -1021,43 +1022,6 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin):
         if last is None:
             return True
         return now - float(last) >= self.config.monitor_interval_seconds
-
-    def _fetch_usage(self, now: float) -> ColabUsage | None:
-        self._last_account_usages = {}
-        if getattr(self.driver, "is_multi_account", False) and hasattr(
-            self.driver, "get_all_usage"
-        ):
-            per_account = self.driver.get_all_usage()
-            self._last_account_usages = dict(per_account)
-            for name, entry in per_account.items():
-                self.state.account_usage[name] = {
-                    "balance": float(entry.balance),
-                    "usage_rate": float(entry.usage_rate),
-                    "active_assignments": int(entry.active_assignments),
-                    "fetched_at": now,
-                }
-            if not per_account:
-                return None
-            usage = ColabUsage(
-                balance=sum(float(entry.balance) for entry in per_account.values()),
-                usage_rate=sum(float(entry.usage_rate) for entry in per_account.values()),
-                active_assignments=sum(
-                    int(entry.active_assignments) for entry in per_account.values()
-                ),
-            )
-        else:
-            try:
-                usage = self.driver.cli.get_usage()
-            except Exception as exc:
-                self.logger.warning("colab usage fetch failed: %s", redact(str(exc)))
-                return None
-        self.state.last_usage = {
-            "balance": float(usage.balance),
-            "usage_rate": float(usage.usage_rate),
-            "active_assignments": int(usage.active_assignments),
-            "fetched_at": now,
-        }
-        return usage
 
     def _lane_cooldown_remaining(self, lane: str, now: float) -> float:
         record = self.state.lane_backoff.get(lane) or {}

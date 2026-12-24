@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,7 +20,9 @@ from clearml_colab_autoscaler.colab_cli import (
 )
 from clearml_colab_autoscaler.config import ColabAccountConfig, ScalerConfig, load_config
 from clearml_colab_autoscaler.driver import ColabDriver
+from clearml_colab_autoscaler.observability import MetricsStore, snapshot_from_pool
 from clearml_colab_autoscaler.scaler import PREEMPT_REASON, ColabPoolScaler
+from clearml_colab_autoscaler.webhooks import WebhookAlerter
 
 ROOT = Path(__file__).resolve().parents[1]
 SESSION = "cml-colab-l4-abc123"
@@ -2594,3 +2598,176 @@ def test_ghost_worker_sweep_can_be_disabled(tmp_path: Path) -> None:
     scaler.tick()
     api.tasks.get_all.assert_not_called()
     assert "RECOVER_ORPHAN_TASK" not in _kinds(scaler)
+
+
+# --- Multi-account usage: a partial fetch must not collapse the pool total ---
+
+
+def _usage_pool(tmp_path: Path, clock: Clock) -> tuple[ColabPoolScaler, dict[str, MagicMock]]:
+    scaler, clis = _multi_scaler(
+        tmp_path,
+        clock,
+        queues=["gpu-mid-p1"],
+        qtf={"gpu-mid-p1": ["L4"]},
+    )
+    clis["a"].get_usage.return_value = ColabUsage(0.0, 0.0, 0)
+    clis["b"].get_usage.return_value = ColabUsage(950.26, 4.0, 1)
+    return scaler, clis
+
+
+def _recording_urlopen(sent: list[dict[str, object]]) -> Any:
+    def send(request: Any, timeout: float = 0) -> Any:
+        sent.append({"body": request.data})
+        return NS(status=200)
+
+    return send
+
+
+def _detach(b: MagicMock) -> None:
+    b.get_usage.side_effect = ConnectionResetError("connection was lost")
+
+
+def test_partial_usage_fetch_carries_a_fresh_cache_for_the_failed_account(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+
+    first = scaler._fetch_usage(clock.t)
+    assert first is not None and first.balance == 950.26
+
+    # Tick 2: b's `colab usage` drops on the network; a still reports 0.00.
+    clock.advance(300)
+    _detach(clis["b"])
+    with caplog.at_level(logging.WARNING, logger="clearml_colab_autoscaler.scaler"):
+        usage = scaler._fetch_usage(clock.t)
+    assert usage is not None
+    assert usage.balance == 950.26  # not the 0.0 of the one account that answered
+    assert (usage.usage_rate, usage.active_assignments) == (4.0, 1)
+    assert scaler.state.last_usage["balance"] == 950.26
+    assert scaler.state.account_usage["b"]["fetched_at"] == clock.t - 300  # cache untouched
+    assert set(scaler._last_account_usages) == {"a", "b"}
+    assert "using cached usage for account b" in caplog.text
+
+
+def test_partial_usage_fetch_does_not_trip_the_cost_fuse_or_alert(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    scaler.config.enable_monitor = True
+    scaler.config.min_cu_balance = 100.0
+    scaler.config.high_tier_min_cu_balance = 500.0
+    scaler.monitor.report = MagicMock()
+    sent: list[dict[str, object]] = []
+    alerter = WebhookAlerter(
+        "https://hooks.example.com/services/T000/B000/XXXX",
+        "generic",
+        cooldown_seconds=0.0,
+        urlopen=_recording_urlopen(sent),
+    )
+    scaler.attach_webhooks(alerter)
+
+    # A queued L4 task on a healthy pool: the first tick allocates nothing new
+    # without capacity, but the usage path and the fuses all run.
+    scaler.tick()
+    assert scaler.state.last_usage["balance"] == 950.26
+
+    clock.advance(300)
+    _detach(clis["b"])
+    scaler.tick()
+
+    # The fuse sees the real total, not 0.0: nothing is refused for balance.
+    assert [a.kind for a in scaler.last_actions if "BALANCE" in a.kind] == []
+    assert scaler.state.last_usage["balance"] == 950.26
+    kept, blocked = scaler._apply_balance_guard("gpu-mid-p1", ["L4", "G4"])
+    assert kept == ["L4", "G4"] and blocked is None
+    # The monitor got the carried total and both per-account series.
+    report = scaler.monitor.report.call_args.kwargs
+    assert report["usage"].balance == 950.26
+    assert set(report["account_usages"]) == {"a", "b"}
+    # And no false BALANCE_LOW reached the webhook.
+    events = [json.loads(str(call["body"]))["event"] for call in sent]
+    assert "BALANCE_LOW" not in events
+
+
+def test_cold_start_partial_usage_fetch_keeps_the_last_total_and_returns_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    # No cache for b yet, and a previous total from before a restart.
+    scaler.state.last_usage = {"balance": 950.26, "usage_rate": 4.0, "active_assignments": 1}
+
+    _detach(clis["b"])
+    with caplog.at_level(logging.WARNING, logger="clearml_colab_autoscaler.scaler"):
+        assert scaler._fetch_usage(clock.t) is None
+    assert scaler.state.last_usage["balance"] == 950.26  # not overwritten with 0.0
+    assert "b" not in scaler.state.account_usage
+    # The healthy account still updates its own series.
+    assert scaler._last_account_usages == {"a": ColabUsage(0.0, 0.0, 0)}
+    assert "skipping combined usage total: missing usage for account(s) b" in caplog.text
+
+
+def test_stale_cached_usage_counts_as_missing(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    assert scaler._fetch_usage(clock.t) is not None
+    ttl = scaler._usage_cache_ttl()
+    assert ttl == max(3.0 * scaler.config.monitor_interval_seconds, 1800.0)
+
+    _detach(clis["b"])
+    # One second past the TTL the cache can no longer stand in.
+    clock.t = scaler.state.account_usage["b"]["fetched_at"] + ttl + 1.0
+    assert scaler._fetch_usage(clock.t) is None
+    assert scaler.state.last_usage["fetched_at"] != clock.t
+    assert "b" not in scaler._last_account_usages
+
+    # Inside the TTL it can.
+    clock.t = scaler.state.account_usage["b"]["fetched_at"] + ttl
+    recovered = scaler._fetch_usage(clock.t)
+    assert recovered is not None and recovered.balance == 950.26
+
+
+def test_usage_without_account_names_falls_back_to_the_state_cache(tmp_path: Path) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    assert scaler._fetch_usage(clock.t) is not None
+    # A driver double that exposes neither account_names nor enabled slots.
+    del clis["b"].get_usage.side_effect
+    _detach(clis["b"])
+    driver = NS(
+        is_multi_account=True,
+        get_all_usage=lambda: {"a": ColabUsage(0.0, 0.0, 0)},
+    )
+    scaler.driver = driver
+    clock.advance(60)
+    usage = scaler._fetch_usage(clock.t)
+    assert usage is not None and usage.balance == 950.26
+
+
+def test_partial_usage_fetch_keeps_the_prometheus_total(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    scaler._fetch_usage(clock.t)
+    _detach(clis["b"])
+    clock.advance(60)
+    assert scaler._fetch_usage(clock.t) is not None
+
+    store = MetricsStore(clock=lambda: clock.t)
+    store.record(
+        snapshot_from_pool(
+            state=scaler.state,
+            sessions=[],
+            managed=[],
+            external=[],
+            queues={},
+            accounts_total=2,
+        )
+    )
+    text = store.render()
+    assert "clearml_colab_balance_total_cu 950.26" in text
+    assert 'clearml_colab_balance_cu{account="a"} 0.0' in text
+    assert 'clearml_colab_balance_cu{account="b"} 950.26' in text

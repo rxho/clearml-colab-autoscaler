@@ -17,6 +17,7 @@ from clearml_colab_autoscaler import (
     spinup,
     state,
     upgrade,
+    usage,
 )
 
 ROOT = Path(__file__).resolve().parents[1] / "src" / "clearml_colab_autoscaler"
@@ -29,6 +30,7 @@ SPLIT_MODULES = [
     "spinup",
     "state",
     "upgrade",
+    "usage",
 ]
 
 
@@ -62,6 +64,7 @@ def test_scaler_reexports_point_at_the_extracted_definitions() -> None:
     assert issubclass(scaler.ColabPoolScaler, recovery.OrphanRecoveryMixin)
     assert issubclass(scaler.ColabPoolScaler, upgrade.UpgradeMixin)
     assert issubclass(scaler.ColabPoolScaler, spinup.AsyncSpinUpMixin)
+    assert issubclass(scaler.ColabPoolScaler, usage.UsageMixin)
     # Internal helpers the tests call directly still live on the scaler.
     for name in (
         "_recover_stopped_worker_tasks",

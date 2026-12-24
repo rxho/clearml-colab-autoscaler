@@ -1,6 +1,6 @@
 [project]
 name = "clearml-colab-autoscaler"
-version = "0.9.1"
+version = "0.9.2"
 description = "ClearML CloudDriver plugin and Colab GPU pool autoscaler"
 readme = "README.md"
 license = "MIT"
@@ -90,6 +90,7 @@ module = [
     "clearml_colab_autoscaler.recovery",
     "clearml_colab_autoscaler.upgrade",
     "clearml_colab_autoscaler.spinup",
+    "clearml_colab_autoscaler.usage",
     "clearml_colab_autoscaler.orphan_watch",
 ]
 disable_error_code = ["misc"]
