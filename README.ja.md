@@ -10,11 +10,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
 
-**Google Colab Pro+ の GPU・TPU（1 アカウントでも複数アカウントでも）を、コストを意識した自動化の ClearML コンピュートプールに変え、無料/ローカルの GPU とシームレスに連携させます。**
+**Google Colab Pro+ の GPU / TPU（単一・複数アカウント対応）を ClearML のオンデマンド計算プールとして活用できます。ローカルや無料の GPU を優先し、キューが溜まったときだけ Colab を自動でスケールアウトします。**
 
 なお、ドキュメントサイトは英語と簡体字中国語（`/zh/`）で提供されています。
 
-`clearml-colab-autoscaler` は、ClearML の [`CloudDriver`](https://github.com/clearml/clearml) プラグインと、ClearML キューの需要と上限付きの Colab ランタイムプールを調整するサイドカーの組み合わせです。[`google-colab-cli`](https://pypi.org/project/google-colab-cli/)（`colab --auth=adc`）を使って割り当てを行い、無料のローカル worker にタスクを先に取得させ、自分が作成していない Colab セッションには一切手を加えません。
+ClearML のキューを監視し、上限内で Colab ランタイムを `google-colab-cli`（`colab --auth=adc`）で自動起動・停止します。自分が作成していない Colab セッションには一切手を出しません。
 
 ## アーキテクチャ
 
@@ -67,7 +67,7 @@ LAN 上のスケーラーは `http://apiserver:8008` と通信します。Colab 
 | 複数アカウントの Colab フェイルオーバー | 手動 | なし | **あり**: `highest_balance`、`priority`、`round_robin` |
 | ネイティブ Colab TPU v5e / v6e の分離 | 手動 | なし | **あり**: `tpu-p0` / `tpu-p1` レーン。GPU 系と TPU 系がキューを共有することはありません |
 | ローテーション式 Jupyter keepalive | 手動 | なし | **あり**: kernel のハートビートをローテーション |
-| T4 から中級 GPU へのロスレスなライブアップグレード（`tasks.reset` 不要） | なし | なし | **あり**: 先に確保、クローン、切り替えの順で実行 |
+| T4 から中級 GPU へのロスレスなライブアップグレード（`tasks.reset` 不要） | なし | なし | **あり**: 確保、クローン、切り替えの順で実行 |
 | キューの重なりを利用した重複ゼロのデータセット取得 | なし | なし | **あり**: `clearml-colab-prefetch` |
 | アーティファクトを保持するゴースト worker のリカバリー | なし | なし | **あり**: `org_pip` を引き継いでクローン、系統ごとに上限あり |
 | `gcloud` 不要の `auth login` + `doctor` / `status` | 該当なし | 該当なし | **あり**: 内蔵 |
@@ -115,6 +115,8 @@ clearml-colab-autoscaler doctor --config ./config/config.yaml
 ```
 
 ### 4. サイドカーを起動して状態を確認
+
+`deploy/compose.colab-scaler.yaml` の `colab-autoscaler` サービスを、ClearML の `compose.yaml` に貼り付けてください。`examples/docker-compose-stack/` の参照用スタックを使っても構いません。
 
 ```bash
 docker compose up -d colab-autoscaler
@@ -198,16 +200,16 @@ scaler:
 | ドキュメント | 内容 |
 | --- | --- |
 | [ドキュメント ホーム](https://rxho.github.io/clearml-colab-autoscaler/) | 概要、アーキテクチャ、機能一覧 |
-| [クイックスタート](https://rxho.github.io/clearml-colab-autoscaler/getting-started/quickstart/) | 前提条件、公開用 worker URL、Compose サイドカー |
+| [クイックスタート](https://rxho.github.io/clearml-colab-autoscaler/getting-started/quickstart/) | 前提条件、外部公開用 worker URL、Compose サイドカー |
 | [マルチアカウント](https://rxho.github.io/clearml-colab-autoscaler/guides/multi-account/) | アカウントプール、選択ポリシー、フェイルオーバー |
 | [TPU](https://rxho.github.io/clearml-colab-autoscaler/guides/tpu/) | `V5E1` / `V6E1` キューと TorchTPU の実践ノート |
-| [GPU アップグレード](https://rxho.github.io/clearml-colab-autoscaler/guides/gpu-upgrade/) | 先に確保する方式の `MigrationHelper` アップグレード |
+| [GPU アップグレード](https://rxho.github.io/clearml-colab-autoscaler/guides/gpu-upgrade/) | 新しい GPU を先に確保してから切り替える `MigrationHelper` による無停止アップグレード |
 | [データセット](https://rxho.github.io/clearml-colab-autoscaler/guides/datasets/) | `declare_datasets` + `ensure_datasets` |
 | [オブザーバビリティ](https://rxho.github.io/clearml-colab-autoscaler/guides/observability/) | Monitor、`/metrics`、webhook |
 | [設定リファレンス](https://rxho.github.io/clearml-colab-autoscaler/reference/configuration/) | すべての YAML フィールドと環境変数による上書き |
 | [CLI リファレンス](https://rxho.github.io/clearml-colab-autoscaler/reference/cli/) | `clearml-colab-autoscaler` と `clearml-colab-prefetch` |
 | [トラブルシューティング](https://rxho.github.io/clearml-colab-autoscaler/reference/troubleshooting/) | 412、503、TPU のタイムアウト、ゴースト worker |
-| [アーキテクチャ](docs/architecture.md) | モジュール構成と設計メモ |
+| [アーキテクチャ](https://rxho.github.io/clearml-colab-autoscaler/architecture/) | モジュール構成と設計メモ |
 
 | サンプル | 内容 |
 | --- | --- |
@@ -231,7 +233,7 @@ uv run --group docs mkdocs build --strict
 
 ## コンプライアンスと免責事項
 
-Google Colab Pro または Pro+ のサブスクリプションと、ご自身の `google-colab-cli` のインストールをご用意いただく必要があり、Google Colab の利用規約を遵守する責任はユーザーにあります。`clearml-colab-autoscaler` は MIT ライセンスの独立したコミュニティプロジェクトであり、Google および ClearML とは提携しておらず、その保証・承認を受けるものでもありません。
+Google Colab Pro / Pro+ の契約と google-colab-cli の準備は利用者側で行い、Google Colab の利用規約を遵守してください。本プロジェクトは MIT ライセンスの独立したコミュニティ製ツールであり、Google および ClearML とは無関係です。
 
 ## ライセンス
 
