@@ -397,3 +397,30 @@ def test_scaler_forwards_alerts_after_a_tick(tmp_path: Path) -> None:
         "[critical] BALANCE_LOW: total compute-unit balance 10.00 is below min_cu_balance 50.00",
         "[warning] RECOVER_ORPHAN_TASK: clone recovery: cloned p to c",
     ]
+
+
+def test_cold_start_partial_accounts_do_not_fire_balance_low() -> None:
+    """Tick 1: `primary` answers 0.0 CU, `secondary` fails, no total exists yet."""
+    alerter, sent, _now = _alerter(cooldown_seconds=0.0)
+    cold = State(balance=0.0, per_account=True)
+    assert cold.account_usage == {"a": {"balance": 0.0}} and cold.last_usage == {}
+
+    # Two accounts configured, one reported: the sum is not a pool total.
+    assert alerter.forward_tick([], cold, min_cu_balance=10.0, accounts_total=2) == []
+    assert sent == []
+    # Without the account count the old behaviour is kept.
+    assert alerter.forward_tick([], cold, min_cu_balance=10.0) == ["BALANCE_LOW"]
+    # A complete per-account set is a valid total.
+    complete = State(balance=0.0, per_account=True)
+    complete.account_usage["b"] = {"balance": 950.0}
+    assert alerter.forward_tick([], complete, min_cu_balance=10.0, accounts_total=2) == []
+
+
+def test_pool_balance_prefers_the_validated_total() -> None:
+    alerter, _sent, _now = _alerter(cooldown_seconds=0.0)
+    state = State(balance=950.26, per_account=True)
+    state.last_usage = {"balance": 950.26}
+    # `last_usage` wins over the partial per-account sum even with a count given.
+    assert alerter._pool_balance(state, accounts_total=2) == 950.26
+    assert alerter._pool_balance(State(balance=0.0, per_account=True), 2) is None
+    assert alerter._pool_balance(State(balance=None, per_account=True), 2) is None

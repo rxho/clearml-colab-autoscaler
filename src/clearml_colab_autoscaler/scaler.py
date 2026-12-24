@@ -302,6 +302,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
                 self.state,
                 monitor_alerts=monitor_alerts,
                 min_cu_balance=float(self.config.min_cu_balance),
+                accounts_total=self._accounts_total(),
             )
         return actions
 

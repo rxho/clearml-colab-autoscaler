@@ -98,6 +98,11 @@ class TickSnapshot:
     gpu_metrics: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _covers_pool(series: Mapping[str, float], accounts_total: int) -> bool:
+    """Whether one series accounts for every configured account."""
+    return accounts_total <= 0 or len(series) >= accounts_total
+
+
 def snapshot_from_pool(
     *,
     state: Any,
@@ -231,26 +236,36 @@ class MetricsStore:
         workers: Counter[tuple[str, str]] = Counter()
         for worker in snapshot.workers:
             workers[(worker["kind"], worker["state"])] += 1
+        # A partial set of accounts is not a total: while one account's fetch
+        # fails on a cold start, only the per-account series are published.
+        total_families: list[str] = []
+        if snapshot.balance and _covers_pool(snapshot.balance, snapshot.accounts_total):
+            total_families.append(
+                family(
+                    "clearml_colab_balance_total_cu",
+                    "Compute-unit balance summed over every Colab account.",
+                    [({}, sum(snapshot.balance.values()))],
+                )
+            )
+        if snapshot.usage_rate and _covers_pool(snapshot.usage_rate, snapshot.accounts_total):
+            total_families.append(
+                family(
+                    "clearml_colab_usage_rate_total_cu_hr",
+                    "Compute-unit burn per hour summed over every Colab account.",
+                    [({}, sum(snapshot.usage_rate.values()))],
+                )
+            )
         blocks = [
             family(
                 "clearml_colab_balance_cu",
                 "Compute-unit balance per Colab account.",
                 [([("account", name)], value) for name, value in snapshot.balance.items()],
             ),
-            family(
-                "clearml_colab_balance_total_cu",
-                "Compute-unit balance summed over every Colab account.",
-                [({}, sum(snapshot.balance.values()))] if snapshot.balance else [],
-            ),
+            *total_families,
             family(
                 "clearml_colab_usage_rate_cu_hr",
                 "Compute-unit burn per hour per Colab account.",
                 [([("account", name)], value) for name, value in snapshot.usage_rate.items()],
-            ),
-            family(
-                "clearml_colab_usage_rate_total_cu_hr",
-                "Compute-unit burn per hour summed over every Colab account.",
-                [({}, sum(snapshot.usage_rate.values()))] if snapshot.usage_rate else [],
             ),
             family(
                 "clearml_colab_idle_burn_cu_hr",

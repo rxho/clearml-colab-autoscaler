@@ -2771,3 +2771,30 @@ def test_partial_usage_fetch_keeps_the_prometheus_total(
     assert "clearml_colab_balance_total_cu 950.26" in text
     assert 'clearml_colab_balance_cu{account="a"} 0.0' in text
     assert 'clearml_colab_balance_cu{account="b"} 950.26' in text
+
+
+def test_cold_start_tick_alerts_nothing_on_a_partial_first_reading(
+    tmp_path: Path,
+) -> None:
+    """Tick 1 of a new two-account pool: a answers 0.0 CU, b fails outright."""
+    clock = Clock()
+    scaler, clis = _usage_pool(tmp_path, clock)
+    scaler.config.enable_monitor = True
+    scaler.config.min_cu_balance = 100.0
+    scaler.monitor.report = MagicMock()
+    sent: list[dict[str, object]] = []
+    scaler.attach_webhooks(
+        WebhookAlerter(
+            "https://hooks.example.com/services/T000/B000/XXXX",
+            "generic",
+            cooldown_seconds=0.0,
+            urlopen=_recording_urlopen(sent),
+        )
+    )
+    _detach(clis["b"])
+
+    scaler.tick()
+    assert scaler.state.last_usage is None  # no total was invented
+    assert set(scaler.state.account_usage) == {"a"}
+    events = [json.loads(str(call["body"]))["event"] for call in sent]
+    assert "BALANCE_LOW" not in events

@@ -152,15 +152,25 @@ class WebhookAlerter:
         logger.info("webhook %s delivered %s", redact_webhook_url(self.url), kind)
         return True
 
-    def _pool_balance(self, state: Any) -> float | None:
+    def _pool_balance(self, state: Any, accounts_total: int = 0) -> float | None:
+        """The validated pool total, or None when only part of the pool reported.
+
+        ``last_usage`` is the combined figure the scaler publishes once every
+        enabled account is covered, so it is preferred. Summing the per-account
+        readings is only a valid total when they are complete: on a cold start
+        one account answering ``0.0`` while another fails must not look like an
+        empty pool.
+        """
+        last = getattr(state, "last_usage", None) or {}
+        if last.get("balance") is not None:
+            return float(last["balance"])
         usage = dict(getattr(state, "account_usage", None) or {})
         values = [
             float(entry["balance"]) for entry in usage.values() if entry.get("balance") is not None
         ]
-        if values:
-            return sum(values)
-        last = getattr(state, "last_usage", None) or {}
-        return float(last["balance"]) if last.get("balance") is not None else None
+        if not values or (accounts_total > 0 and len(values) < accounts_total):
+            return None
+        return sum(values)
 
     def forward_tick(
         self,
@@ -169,6 +179,7 @@ class WebhookAlerter:
         *,
         monitor_alerts: list[dict[str, str]] | None = None,
         min_cu_balance: float = 0.0,
+        accounts_total: int = 0,
     ) -> list[str]:
         """Forward what one tick produced. Returns the event kinds attempted."""
         attempted: list[str] = []
@@ -185,7 +196,7 @@ class WebhookAlerter:
                     details={"session": subject},
                 ):
                     attempted.append(kind)
-            balance = self._pool_balance(state)
+            balance = self._pool_balance(state, accounts_total)
             if min_cu_balance > 0 and balance is not None and balance < min_cu_balance:
                 if self.alert(
                     "BALANCE_LOW",

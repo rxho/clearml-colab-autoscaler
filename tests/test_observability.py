@@ -484,3 +484,47 @@ def test_metrics_config_validation() -> None:
     with pytest.raises(ConfigError, match="health_stale_seconds"):
         _make_config(health_stale_seconds=0)
     assert _make_config(metrics_port=9100).metrics_port == 9100
+
+
+def test_metrics_omit_pool_totals_until_every_account_reported() -> None:
+    # Cold start: primary answered 0.0 CU, secondary failed, so no total exists.
+    state = SimpleNamespace(
+        sessions={},
+        account_usage={"primary": {"balance": 0.0, "usage_rate": 1.5}},
+        last_usage=None,
+    )
+
+    def publish(source: SimpleNamespace, accounts_total: int) -> None:
+        store.record(
+            snapshot_from_pool(
+                state=source,
+                sessions=[],
+                managed=[],
+                external=[],
+                queues={},
+                accounts_total=accounts_total,
+            )
+        )
+
+    store = MetricsStore(clock=lambda: 1000.0)
+    publish(state, 2)
+    text = store.render()
+    assert 'clearml_colab_balance_cu{account="primary"} 0.0' in text
+    assert 'clearml_colab_usage_rate_cu_hr{account="primary"} 1.5' in text
+    # The two total families are absent entirely, not reported as zero.
+    assert "clearml_colab_balance_total_cu" not in text
+    assert "clearml_colab_usage_rate_total_cu_hr" not in text
+
+    # Once the second account reports, the totals come back.
+    state.account_usage["secondary"] = {"balance": 950.26, "usage_rate": 4.0}
+    publish(state, 2)
+    text = store.render()
+    assert "clearml_colab_balance_total_cu 950.26" in text
+    assert "clearml_colab_usage_rate_total_cu_hr 5.5" in text
+
+    # Single-account pools are never gated.
+    single = SimpleNamespace(
+        sessions={}, account_usage={}, last_usage={"balance": 7.0, "usage_rate": 1.0}
+    )
+    publish(single, 1)
+    assert "clearml_colab_balance_total_cu 7.0" in store.render()
