@@ -8,6 +8,18 @@
 - Add accounts or lower the per-account caps.
 - If every account refuses, the tick logs `SPIN_UP_FAILED` for the queue and retries after `max_alloc_backoff_seconds`.
 
+## HTTP 502 on an allocation
+
+`502 Bad Gateway` from Colab's frontend gateway has two causes seen in production:
+
+1. **A first-time Colab account has not accepted the Terms of Service.** Open `https://colab.research.google.com/` once in a browser with that account before its first runtime allocation. `auth login` prints this reminder.
+2. **Backend TPU capacity timeout at about 240 seconds.** GPU tiers often allocate in seconds, while TPU pools can time out at the gateway: `V6E1` in general, and `V5E1` during peak US hours.
+
+    - Prefer `V5E1` as the primary reliable TPU tier.
+    - If 502 persists, verify the account is activated with a quick GPU probe (allocate a `T4` once by hand or with `colab new`), and keep `create_request_timeout_seconds` at 300 so the scaler, not the gateway, owns the timeout.
+
+Like 412 and 503, a 502 is an allocation failure: the account and tier cool down and the next account or tier is tried.
+
 ## HTTP 503 and `TooManyAssignmentsError`
 
 Same handling as 412. The scaler sets `COLAB_CLI_ASSIGN_RETRIES=0` so the CLI returns at once instead of retrying inside `colab new`, and the scaler owns the retry order. `502`, `504`, `429`, `Allocation refused`, `QUOTA_DENIED`, and `DENYLISTED` take the same path.

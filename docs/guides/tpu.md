@@ -61,3 +61,12 @@ Importing `torch` opens `/dev/vfio/0` through `PjRtCApiClient` and takes an **ex
 ## Troubleshooting
 
 See [Troubleshooting](../reference/troubleshooting.md#cold-tpu-timeouts): the `create_request_timeout_seconds` timeout and the delayed `[?]` orphan sweep.
+
+### Field note: HTTP 502 on TPU allocations
+
+Two causes seen in production:
+
+1. **A brand-new Colab account never opened Colab in a browser.** Until `https://colab.research.google.com/` has been opened once with that account and the Terms of Service accepted, the first allocation fails with `502`. `auth login` prints a reminder; do it once per new account.
+2. **Backend TPU capacity timeout at about 240 seconds.** GPU tiers may allocate in seconds while TPU pools time out at Colab's frontend gateway: `V6E1` in general, and `V5E1` during peak US hours.
+
+Use `V5E1` as the primary reliable TPU tier. If 502 persists, verify the account is activated with a quick GPU probe (allocate a `T4` once), then retry the TPU.

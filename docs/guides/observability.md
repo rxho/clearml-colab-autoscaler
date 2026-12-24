@@ -50,7 +50,7 @@ scaler:
 | Anything else | `503` |
 
 ```json
-{"status": "ok", "version": "0.9.1", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
+{"status": "ok", "version": "0.9.2", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
 ```
 
 The Docker image enables the endpoints out of the box: `COLAB_SCALER_METRICS_PORT=9108` and `COLAB_SCALER_METRICS_BIND=127.0.0.1` are image defaults, so its `HEALTHCHECK` calls `/healthz` every 30 seconds on loopback with no extra config and nothing is reachable from outside the container. Set `COLAB_SCALER_METRICS_PORT=0` to turn the server and the probe off. The server is not started under `--once` or `--dry-run`.

@@ -171,6 +171,7 @@ clearml-colab-autoscaler/
 │       ├── recovery.py           # OrphanRecoveryMixin
 │       ├── upgrade.py            # UpgradeMixin
 │       ├── spinup.py             # AsyncSpinUpMixin
+│       ├── usage.py              # UsageMixin: combined pool usage
 │       ├── driver.py             # Official ColabDriver(CloudDriver)
 │       ├── bootstrap.py          # clearml.conf and bootstrap script rendering
 │       ├── orphan_watch.py       # OrphanWatchMixin
@@ -350,7 +351,8 @@ lives in a module it inherits from. `state.py` holds `ScalerState`, the
 persisted record of sessions, booting, migrations, and recovered orphans.
 `recovery.py` holds the shutdown-race and ghost-worker recovery, `upgrade.py`
 the tier-up migration state machine, and `spinup.py` the non-blocking per-lane
-spin-up bookkeeping. `common.py` holds `ScalerAction` and the small helpers
+spin-up bookkeeping. `usage.py` combines the per-account compute-unit readings
+and refuses to publish a total while an enabled account's reading is missing. `common.py` holds `ScalerAction` and the small helpers
 these modules share. `scaler.py` re-exports the old names, so existing imports
 keep working. `ColabDriver` is split the same way: `bootstrap.py` renders
 `clearml.conf` and the bootstrap script, `orphan_watch.py` owns the delayed
