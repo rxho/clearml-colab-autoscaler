@@ -291,6 +291,13 @@ def add_auth_parser(subparsers: Any) -> None:
     )
 
 
+TERMS_NOTE = (
+    "Note: if this is a brand-new Colab account, open "
+    "https://colab.research.google.com/ once in a browser to accept Colab Terms of "
+    "Service before its first runtime allocation."
+)
+
+
 def login_command(
     args: argparse.Namespace,
     *,
@@ -332,6 +339,7 @@ def login_command(
         return 130
     print(f"Wrote Application Default Credentials to {out_path} (mode 0600).")
     if args.no_verify:
+        print(TERMS_NOTE)
         return 0
     try:
         if verify is not None:
@@ -342,6 +350,8 @@ def login_command(
         print(f"error: {exc}", file=sys.stderr)
         return 1
     print(f"Verified: balance {balance:.2f} CU, {assignments} active assignment(s).")
+    # A fresh account that never opened Colab is refused at allocation (HTTP 502).
+    print(TERMS_NOTE)
     return 0
 
 

@@ -15,6 +15,7 @@ from clearml_colab_autoscaler import auth
 from clearml_colab_autoscaler.auth import (
     REDIRECT_URI,
     SCOPES,
+    TERMS_NOTE,
     AuthError,
     adc_document,
     build_authorization_url,
@@ -352,3 +353,38 @@ def test_login_requires_a_code_before_writing(tmp_path: Path) -> None:
         assert login_command(_args(tmp_path, code=""), input_fn=lambda _: "", urlopen=exchange) == 1
     assert called == []
     assert not Path(_args(tmp_path).out).exists()
+
+
+def test_login_reminds_new_accounts_to_accept_the_terms_of_service(tmp_path: Path) -> None:
+    args = _args(tmp_path, no_verify=True, code="auth-code-123")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        code = login_command(args, urlopen=_exchange_ok)
+    text = out.getvalue()
+    assert code == 0
+    # One reminder line, printed after the success message.
+    assert text.rstrip().splitlines()[-1] == TERMS_NOTE
+    assert text.count("https://colab.research.google.com/") == 1
+    for secret in (REFRESH_TOKEN, "access-value", CLIENT["client_secret"], "auth-code-123"):
+        assert secret not in text
+
+    # The verified path prints it too, after the verification line.
+    verified_out = io.StringIO()
+    args = _args(
+        tmp_path, out=str(tmp_path / "adc" / "verified.json"), no_verify=False, code="auth-code-123"
+    )
+    with redirect_stdout(verified_out):
+        code = login_command(args, urlopen=_exchange_ok, verify=lambda ns, path: (87.53, 2))
+    lines = verified_out.getvalue().rstrip().splitlines()
+    assert code == 0
+    assert lines[-2:] == [
+        "Verified: balance 87.53 CU, 2 active assignment(s).",
+        TERMS_NOTE,
+    ]
+
+    # A failed login never prints the reminder.
+    failing = io.StringIO()
+    args = _args(tmp_path, out=str(tmp_path / "adc" / "failed.json"), no_verify=True, code="")
+    with redirect_stdout(failing):
+        code = login_command(args, urlopen=_exchange_ok)
+    assert code == 1 and TERMS_NOTE not in failing.getvalue()
