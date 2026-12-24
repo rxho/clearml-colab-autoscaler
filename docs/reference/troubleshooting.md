@@ -34,11 +34,13 @@ A cold `V5E1` or `V6E1` assignment can take several minutes, longer than the CLI
 
 ## Cloudflare Tunnel 100 MB request limit
 
-Cloudflare's free plan caps a single request at 100 MB. Artifact and dataset downloads go through `worker_files_server`, so a large model or dataset download fails mid-request.
+Cloudflare's free plan caps a single **request body** at 100 MB. The cap applies to **uploads**: a Colab VM pushing one artifact or checkpoint larger than 100 MB to `worker_files_server` through the tunnel gets `413 Payload Too Large`. Downloads are not affected by this limit.
 
-- Prefer the dataset cache's parallel range downloads (`data_cache.enable_prefetch`, `data_cache.connections`): each range stays under the limit.
-- Keep checkpoints small enough, or upload several files instead of one.
+- Keep each uploaded file under 100 MB, or split a large artifact into several files.
+- Set ClearML `output_uri` to an S3, R2, or GCS location so artifacts and models upload to object storage directly and never cross the tunnel.
 - Raise the limit on a paid plan, or serve the files host from a different proxy. See [Quickstart](../getting-started/quickstart.md#2-public-worker-urls).
+
+Separately, for fast dataset hydration prefer the cache's parallel range downloads (`data_cache.enable_prefetch`, `data_cache.connections`): they speed up fetching large datasets and are not a workaround for the upload limit.
 
 ## Zombie dequeue after a stop
 

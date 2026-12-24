@@ -60,7 +60,7 @@ ingress:
   - http_status: 404
 ```
 
-Cloudflare free plans cap a single request at 100 MB. Large artifact and dataset downloads go through the files host, so prefer the dataset cache's parallel range downloads for anything big; see [Troubleshooting](../reference/troubleshooting.md#cloudflare-tunnel-100-mb-request-limit).
+Cloudflare's free plan caps a single **request body** at 100 MB. That limit is on what the VM **uploads** through `worker_files_server`: one artifact or checkpoint over 100 MB is rejected with `413 Payload Too Large`. Keep each uploaded file under 100 MB, split large artifacts, or set ClearML `output_uri` to an S3, R2, or GCS bucket so artifacts upload to object storage directly and bypass the tunnel. Downloads are not limited; see [Troubleshooting](../reference/troubleshooting.md#cloudflare-tunnel-100-mb-request-limit).
 
 ### Nginx
 
