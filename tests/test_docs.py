@@ -5,16 +5,22 @@ from __future__ import annotations
 import ast
 import importlib.util
 import re
+import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from clearml_colab_autoscaler import config as config_module
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DOC = ROOT / "docs" / "reference" / "configuration.md"
+CONFIG_DOC_ZH = ROOT / "docs" / "reference" / "configuration.zh.md"
+CONFIG_DOCS = {"en": CONFIG_DOC, "zh": CONFIG_DOC_ZH}
+DOCS_DIR = ROOT / "docs"
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")
 EXAMPLES = ROOT / "examples"
 EXPECTED_EXAMPLES = {
     "quickstart_gpu",
@@ -35,11 +41,11 @@ def _load_generator() -> Any:
     return module
 
 
-def _documented_keys() -> dict[str, set[str]]:
-    """YAML key -> set of keys, from the tables in configuration.md."""
+def _documented_keys(path: Path = CONFIG_DOC) -> dict[str, set[str]]:
+    """YAML key -> set of keys, from the tables in a configuration page."""
     documented: dict[str, set[str]] = {}
     section = ""
-    for line in CONFIG_DOC.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("### "):
             # The account-entry table that follows documents list items, not YAML keys.
             section = ""
@@ -55,34 +61,63 @@ def _documented_keys() -> dict[str, set[str]]:
     return documented
 
 
-def test_configuration_reference_covers_exactly_the_yaml_keys() -> None:
-    documented = _documented_keys()
+@pytest.mark.parametrize("lang", sorted(CONFIG_DOCS))
+def test_configuration_reference_covers_exactly_the_yaml_keys(lang: str) -> None:
+    documented = _documented_keys(CONFIG_DOCS[lang])
     assert set(documented) == set(SECTIONS)
     for section in SECTIONS:
         assert documented[section] == set(config_module._SECTIONS[section]), section
 
 
-def test_configuration_reference_names_every_scaler_config_field() -> None:
-    text = CONFIG_DOC.read_text(encoding="utf-8")
+@pytest.mark.parametrize("lang", sorted(CONFIG_DOCS))
+def test_configuration_reference_names_every_scaler_config_field(lang: str) -> None:
+    text = CONFIG_DOCS[lang].read_text(encoding="utf-8")
     for name, field in config_module._SECTIONS.items():
         for key, field_name in field.items():
             assert f"`COLAB_SCALER_{field_name.upper()}`" in text, f"{name}.{key}"
 
 
-def test_configuration_reference_matches_the_generator_output() -> None:
-    """The page is generated; a hand edit or a new field makes this fail."""
-    assert CONFIG_DOC.read_text(encoding="utf-8") == _load_generator().render()
+def test_configuration_references_match_the_generator_output() -> None:
+    """Both pages are generated; a hand edit or a new field makes this fail."""
+    generator = _load_generator()
+    assert CONFIG_DOC.read_text(encoding="utf-8") == generator.render()
+    assert CONFIG_DOC_ZH.read_text(encoding="utf-8") == generator.render_zh()
 
 
-def test_account_entries_are_all_documented() -> None:
-    text = CONFIG_DOC.read_text(encoding="utf-8")
+@pytest.mark.parametrize("lang", sorted(CONFIG_DOCS))
+def test_account_entries_are_all_documented(lang: str) -> None:
+    text = CONFIG_DOCS[lang].read_text(encoding="utf-8")
     for field in config_module.ColabAccountConfig.__dataclass_fields__:
         assert f"| `{field}` |" in text, field
 
 
-def test_documented_defaults_are_the_real_defaults() -> None:
+def test_chinese_reference_shares_types_defaults_and_env_with_english() -> None:
+    """Only prose differs: every table cell except the last must be identical."""
+
+    def cells(path: Path) -> list[list[str]]:
+        rows = [
+            line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("| `")
+        ]
+        return [[cell.strip() for cell in row.strip("|").split("|")] for row in rows]
+
+    english, chinese = cells(CONFIG_DOC), cells(CONFIG_DOC_ZH)
+    assert len(english) == len(chinese)
+    names = re.compile(r"`[^`]+`")
+    for en_row, zh_row in zip(english, chinese, strict=True):
+        if len(en_row) == 3:  # account entries: the type column carries prose
+            continue
+        assert [en_row[0], en_row[2]] == [zh_row[0], zh_row[2]], en_row[0]
+        # The type differs only in the words around the brackets.
+        assert en_row[1].split(" ")[0] == zh_row[1].split(" ")[0], en_row[0]
+        # The env cell differs only in the word "or" between the variables.
+        assert names.findall(en_row[3]) == names.findall(zh_row[3]), en_row[0]
+        assert CJK.search(zh_row[-1]), en_row[0]
+
+
+@pytest.mark.parametrize("lang", sorted(CONFIG_DOCS))
+def test_documented_defaults_are_the_real_defaults(lang: str) -> None:
     live = config_module.ScalerConfig()
-    text = CONFIG_DOC.read_text(encoding="utf-8")
+    text = CONFIG_DOCS[lang].read_text(encoding="utf-8")
     for line in text.splitlines():
         row = re.match(
             r"^\| `([a-z_0-9]+)` \| [^|]+ \| `([^`]*)` \| `COLAB_SCALER_([A-Z_0-9]+)`", line
@@ -187,29 +222,188 @@ _TaglessLoader.add_multi_constructor(
 )
 
 
+def _walk_nav(node: Any, listed: list[str]) -> None:
+    if isinstance(node, dict):
+        for value in node.values():
+            _walk_nav(value, listed)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_nav(item, listed)
+    elif isinstance(node, str):
+        listed.append(node)
+
+
+def _site() -> dict[str, Any]:
+    return yaml.load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"), Loader=_TaglessLoader)
+
+
 def test_mkdocs_nav_points_at_existing_pages() -> None:
-    site = yaml.load((ROOT / "mkdocs.yml").read_text(encoding="utf-8"), Loader=_TaglessLoader)
+    site = _site()
     assert site["site_name"] == "clearml-colab-autoscaler"
     assert site["site_url"] == "https://rxho.github.io/clearml-colab-autoscaler/"
     listed: list[str] = []
+    _walk_nav(site["nav"], listed)
+    assert (DOCS_DIR / "assets" / "mermaid.js").is_file()
+    for page in listed:
+        assert (DOCS_DIR / page).is_file(), page
+    # Every English page is reachable from the nav and nothing else lies around.
+    on_disk = {str(path.relative_to(DOCS_DIR)) for path in DOCS_DIR.rglob("*.md")}
+    english = {path for path in on_disk if not path.endswith(".zh.md")}
+    assert english == set(listed), english ^ set(listed)
+    # Every English page has exactly one Simplified Chinese sibling.
+    assert {path[:-6] + ".md" for path in on_disk if path.endswith(".zh.md")} == english
+
+
+def test_mkdocs_site_is_bilingual_with_translated_navigation() -> None:
+    i18n = next(
+        plugin["i18n"]
+        for plugin in _site()["plugins"]
+        if isinstance(plugin, dict) and "i18n" in plugin
+    )
+    assert i18n["docs_structure"] == "suffix"
+    assert i18n["fallback_to_default"] is True
+    assert i18n["reconfigure_material"] is True
+    assert i18n["reconfigure_search"] is True
+    languages = {language["locale"]: language for language in i18n["languages"]}
+    assert set(languages) == {"en", "zh"}
+    assert languages["en"]["default"] is True and languages["en"]["build"] is True
+    assert languages["zh"]["build"] is True and languages["zh"]["name"] == "简体中文"
+    # Every nav title has a Chinese translation.
+    titles: list[str] = []
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
-            for value in node.values():
-                walk(value)
+            for title, value in node.items():
+                if isinstance(value, str):
+                    titles.append(title)
+                else:
+                    walk(value)
         elif isinstance(node, list):
             for item in node:
                 walk(item)
-        elif isinstance(node, str):
-            listed.append(node)
 
-    walk(site["nav"])
-    assert (ROOT / "docs" / "assets" / "mermaid.js").is_file()
-    for page in listed:
-        assert (ROOT / "docs" / page).is_file(), page
-    # Every markdown page outside assets is reachable from the nav.
-    on_disk = {str(path.relative_to(ROOT / "docs")) for path in (ROOT / "docs").rglob("*.md")}
-    assert on_disk == set(listed), on_disk ^ set(listed)
+    walk(_site()["nav"])
+    for title in titles:
+        assert i18n["languages"][1]["nav_translations"].get(title), title
+
+
+def _fences(path: Path) -> list[str]:
+    """Code blocks without their comments: only the comments may be translated."""
+    blocks: list[str] = []
+    current: list[str] | None = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("```"):
+            if current is None:
+                current = []
+            else:
+                blocks.append("\n".join(current))
+                current = None
+        elif current is not None and not line.lstrip().startswith("#"):
+            current.append(line.split(" # ")[0].rstrip())
+    assert current is None, f"unclosed fence in {path}"
+    return blocks
+
+
+def _english_pages() -> list[Path]:
+    return sorted(path for path in DOCS_DIR.rglob("*.md") if not path.name.endswith(".zh.md"))
+
+
+@pytest.mark.parametrize("page", _english_pages(), ids=lambda path: str(path.relative_to(DOCS_DIR)))
+def test_chinese_pages_mirror_the_english_structure(page: Path) -> None:
+    chinese = page.with_name(page.stem + ".zh.md")
+    english_text = page.read_text(encoding="utf-8")
+    chinese_text = chinese.read_text(encoding="utf-8")
+    assert CJK.search(chinese_text), chinese
+    headings = re.compile(r"^(#{1,6}) ", re.MULTILINE)
+    assert [len(h) for h in headings.findall(english_text)] == [
+        len(h) for h in headings.findall(chinese_text)
+    ], chinese
+    # Copy-paste content never differs between the two languages.
+    assert _fences(page) == _fences(chinese), chinese
+
+
+def test_trilingual_readmes_are_consistent() -> None:
+    readmes = {
+        "en": ROOT / "README.md",
+        "zh": ROOT / "README.zh-CN.md",
+        "ja": ROOT / "README.ja.md",
+    }
+    texts = {lang: path.read_text(encoding="utf-8") for lang, path in readmes.items()}
+    for lang, text in texts.items():
+        first = text.splitlines()[0]
+        assert first == "# clearml-colab-autoscaler", lang
+        for needle in (
+            "(docs/assets/cli-quickstart.svg)",
+            "(docs/assets/monitor-dashboard.svg)",
+            "```mermaid",
+            *[f"examples/{name}" for name in sorted(EXPECTED_EXAMPLES)],
+            *[
+                f"guides/{page}/"
+                for page in ("datasets", "gpu-upgrade", "multi-account", "tpu", "observability")
+            ],
+        ):
+            assert needle in text, f"{lang}: {needle}"
+    disclaimers = {
+        "en": "not affiliated with or endorsed by Google or ClearML",
+        "zh": "没有关联",
+        "ja": "MIT ライセンスの独立した",
+    }
+    for lang, needle in disclaimers.items():
+        assert needle in texts[lang], f"{lang}: disclaimer"
+    # The switcher links every language to the other two, and marks itself.
+    switchers = {
+        "en": "**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)",
+        "zh": "[English](README.md) | **简体中文** | [日本語](README.ja.md)",
+        "ja": "[English](README.md) | [简体中文](README.zh-CN.md) | **日本語**",
+    }
+    for lang, line in switchers.items():
+        assert texts[lang].count(line) == 1, lang
+    switcher = switchers["en"]
+    assert texts["en"].index(switcher) < texts["en"].index("## Architecture")
+    site = "https://rxho.github.io/clearml-colab-autoscaler/"
+    assert f"{site}zh/" in texts["zh"] and f"{site}zh/guides/tpu/" in texts["zh"]
+    assert f"{site}zh/" not in texts["en"]
+    # Japanese keeps the English site and points readers to the Chinese one.
+    assert "/zh/" in texts["ja"]
+    assert "README.zh-CN.md" not in texts["en"].split(switchers["en"])[0]
+    for lang in ("zh", "ja"):
+        assert CJK.search(texts[lang])
+        en_lines, lines = len(texts["en"].splitlines()), len(texts[lang].splitlines())
+        assert abs(en_lines - lines) <= 8, (lang, en_lines, lines)
+        assert _fences(readmes["en"]) == _fences(readmes[lang]), lang
+
+
+def test_cjk_text_stays_in_the_localized_files() -> None:
+    """Only the localized files may contain CJK; everything else is English."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", "."], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    untracked = [
+        str(path.relative_to(ROOT))
+        for path in [*(DOCS_DIR.rglob("*.zh.md")), *(ROOT.glob("README.*.md"))]
+        if str(path.relative_to(ROOT)) not in tracked
+    ]
+    allowed = {
+        "README.md",  # the language switcher names the other languages
+        "README.zh-CN.md",
+        "README.ja.md",
+        "mkdocs.yml",
+        "scripts/gen_config_docs.py",
+        "tests/test_docs.py",
+    }
+
+    def is_allowed(name: str) -> bool:
+        return name in allowed or (name.startswith("docs/") and name.endswith(".zh.md"))
+
+    offenders = [
+        name
+        for name in sorted(set(tracked) | set(untracked))
+        if not is_allowed(name)
+        and (ROOT / name).is_file()
+        and (ROOT / name).suffix in {".md", ".py", ".yml", ".yaml", ".toml", ".svg", ".js"}
+        and CJK.search((ROOT / name).read_text(encoding="utf-8", errors="ignore"))
+    ]
+    assert offenders == []
 
 
 def test_docs_workflow_builds_strictly_and_gates_the_deploy() -> None:
