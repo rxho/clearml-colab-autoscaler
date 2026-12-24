@@ -18,7 +18,7 @@ clearml-colab-autoscaler auth login --out ./config/gcloud/primary.json
 
 这会在浏览器中执行 OAuth2 PKCE 流程，并写入一个权限为 `0600` 的标准 `authorized_user` ADC 文件。OAuth 客户端取自你安装的 `google-colab-cli`，本仓库不内嵌任何凭据。每个账号用不同的 `--out` 路径重复一次即可。`--force` 允许覆盖已有文件，`--no-verify` 跳过登录后的 `colab usage` 检查。
 
-## 2. 公开的 worker URL
+## 2. 公开的 worker URL { #2-public-worker-urls }
 
 scaler 与 ClearML 部署在一起，访问的是局域网主机：
 

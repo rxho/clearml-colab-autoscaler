@@ -24,7 +24,7 @@ Colab 前端网关返回 `502 Bad Gateway`，生产环境中有两种已知原�
 
 处理方式与 412 相同。scaler 会设置 `COLAB_CLI_ASSIGN_RETRIES=0`，让 CLI 立即返回，而不是在 `colab new` 内部重试，重试顺序由 scaler 掌控。`502`、`504`、`429`、`Allocation refused`、`QUOTA_DENIED` 和 `DENYLISTED` 走同一条路径。
 
-## TPU 冷启动超时
+## TPU 冷启动超时 { #cold-tpu-timeouts }
 
 冷启动的 `V5E1` 或 `V6E1` 分配可能需要数分钟，超过 CLI 默认的 HTTP 超时。
 
@@ -32,7 +32,7 @@ Colab 前端网关返回 `502 Bad Gateway`，生产环境中有两种已知原�
 - 请求超时后，会话可能仍已在 Google 侧创建成功。scaler 会在 `scaler.orphan_cleanup_delay_seconds`（默认 60）内持续监视新的 `[?]` 端点，一旦出现就将其取消分配；已有完整名称的残留会话则会被停止。该监视在每个 tick 结束时执行，且在拉起操作进行期间绝不运行。
 - 几个 tick 之后，仍以你的前缀出现在 `colab sessions` 中的残留会话可以手动停止；前缀保护仅覆盖**不**以 `colab.session_prefix` 开头的会话。
 
-## Cloudflare Tunnel 的 100 MB 请求限制
+## Cloudflare Tunnel 的 100 MB 请求限制 { #cloudflare-tunnel-100-mb-request-limit }
 
 Cloudflare 免费计划将单个**请求体**限制为 100 MB。该限制针对**上传**：Colab VM 通过隧道向 `worker_files_server` 推送大于 100 MB 的单个 artifact 或 checkpoint 时，会收到 `413 Payload Too Large`。下载不受此限制影响。
 

@@ -205,7 +205,7 @@ scaler:
 | [配置参考](https://rxho.github.io/clearml-colab-autoscaler/zh/reference/configuration/) | 全部 YAML 字段与环境变量覆盖 |
 | [CLI 参考](https://rxho.github.io/clearml-colab-autoscaler/zh/reference/cli/) | `clearml-colab-autoscaler` 与 `clearml-colab-prefetch` |
 | [故障排查](https://rxho.github.io/clearml-colab-autoscaler/zh/reference/troubleshooting/) | 412、503、TPU 超时、幽灵 worker |
-| [架构](docs/architecture.md) | 模块划分与设计说明 |
+| [架构](https://rxho.github.io/clearml-colab-autoscaler/zh/architecture/) | 模块划分与设计说明 |
 
 | 示例 | 演示内容 |
 | --- | --- |

@@ -254,6 +254,25 @@ def test_mkdocs_nav_points_at_existing_pages() -> None:
     assert {path[:-6] + ".md" for path in on_disk if path.endswith(".zh.md")} == english
 
 
+def test_mkdocs_renders_cta_buttons_and_stable_anchor_ids() -> None:
+    """The home page CTAs are attr_list buttons; zh anchors match the English ids."""
+    assert "attr_list" in _site()["markdown_extensions"]
+    for name in ("index.md", "index.zh.md"):
+        text = (DOCS_DIR / name).read_text(encoding="utf-8")
+        assert "{ .md-button .md-button--primary }" in text, name
+    for name, anchor in (
+        ("reference/troubleshooting.zh.md", "cold-tpu-timeouts"),
+        ("reference/troubleshooting.zh.md", "cloudflare-tunnel-100-mb-request-limit"),
+        ("getting-started/quickstart.zh.md", "2-public-worker-urls"),
+    ):
+        lines = [
+            line
+            for line in (DOCS_DIR / name).read_text(encoding="utf-8").splitlines()
+            if line.startswith("#") and f"{{ #{anchor} }}" in line
+        ]
+        assert len(lines) == 1, (name, anchor)
+
+
 def test_mkdocs_site_is_bilingual_with_translated_navigation() -> None:
     i18n = next(
         plugin["i18n"]
@@ -362,6 +381,9 @@ def test_trilingual_readmes_are_consistent() -> None:
     assert texts["en"].index(switcher) < texts["en"].index("## Architecture")
     site = "https://rxho.github.io/clearml-colab-autoscaler/"
     assert f"{site}zh/" in texts["zh"] and f"{site}zh/guides/tpu/" in texts["zh"]
+    # Every row of the Chinese docs table stays on the Chinese site.
+    assert f"{site}zh/architecture/" in texts["zh"]
+    assert "](docs/architecture.md)" not in texts["zh"]
     assert f"{site}zh/" not in texts["en"]
     # Japanese keeps the English site and points readers to the Chinese one.
     assert "/zh/" in texts["ja"]
