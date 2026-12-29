@@ -151,10 +151,23 @@ class UpgradeMixin:
         return now - float(last) >= self.config.upgrade_probe_interval_seconds
 
     def _probe_upgrade_target(self: ColabPoolScaler, now: float) -> str | None:
+        tier_queues = self._upgrade_tier_queues()
+        # The target listens to the upgrade queue first, then to every queue
+        # of the pools whose tiers include it, so it is never idle by design.
+        queues = self._upgrade_resource_queues()
+        owners = [
+            pool
+            for pool in self.config.pools
+            if all(tier in pool.tiers for tier in self.config.upgrade_to_tiers)
+        ]
+        # The upgrade worker belongs to a pool only when exactly one offers
+        # the target tier; otherwise it is counted against no pool cap.
+        pool = owners[0] if len(owners) == 1 else None
         resource = self._spin_up_resource(
             self.config.upgrade_to_tiers,
-            queues=[self.config.upgrade_queue],
-            tier_queues=self._upgrade_tier_queues(),
+            pool,
+            queues=queues,
+            tier_queues=tier_queues,
         )
         try:
             session_name = self.driver.spin_up_worker(
@@ -167,7 +180,11 @@ class UpgradeMixin:
             self.logger.info("upgrade probe skipped: %s", redact(str(exc)))
             return None
         if session_name:
-            self._note_success(self._clock(), session_name)
+            getter = getattr(self.driver, "session_metadata", None)
+            metadata = dict(getter(session_name) or {}) if getter else {}
+            # The probe's own request says what the worker was built for.
+            metadata.setdefault("pool", resource["pool_name"])
+            self._note_success(self._clock(), session_name, metadata)
         return session_name
 
     def _start_source_stop(
@@ -431,14 +448,23 @@ class UpgradeMixin:
         return len(listed | booting) <= self.config.max_workers
 
     def _upgrade_tier_queues(self: ColabPoolScaler) -> dict[str, list[str]]:
+        """Queues per upgrade target tier: the upgrade queue, then pool queues."""
         upgrade_queue = self.config.upgrade_queue
         mapping: dict[str, list[str]] = {}
         for tier in self.config.upgrade_to_tiers:
-            configured = list(self.config.tier_queues.get(tier) or [])
             queues = [upgrade_queue]
-            queues.extend(name for name in configured if name != upgrade_queue)
+            for pool in self.config.pools:
+                if tier.upper() in pool.tiers:
+                    queues.extend(name for name in pool.worker_queues() if name not in queues)
             mapping[tier] = queues
         return mapping
+
+    def _upgrade_resource_queues(self: ColabPoolScaler) -> list[str]:
+        """Every queue any upgrade target listens to, in target order."""
+        queues: list[str] = []
+        for tier_queues in self._upgrade_tier_queues().values():
+            queues.extend(name for name in tier_queues if name not in queues)
+        return queues
 
     def _upgrade_target_running(
         self: ColabPoolScaler,

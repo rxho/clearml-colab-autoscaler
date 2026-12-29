@@ -325,7 +325,7 @@ class PoolMonitor:
             tier = self._tier_of(worker, name, hardware)
             idle_burn += float(self.config.tier_cu_per_hour.get(tier) or 0.0)
             idle_since = (self.state.sessions.get(name) or {}).get("idle_since")
-            if idle_since and self._keep_warm(tier):
+            if idle_since and self._keep_warm(name, worker):
                 warm_idle_minutes = max(warm_idle_minutes, (now - float(idle_since)) / 60.0)
 
         # TPU runtimes carry no NVML; any GPU-shaped metric they publish is not a
@@ -403,10 +403,18 @@ class PoolMonitor:
             return 250.0
         return None
 
-    def _keep_warm(self, tier: str) -> bool:
-        if tier not in self.config.tier_idle_timeout_minutes:
-            return False
-        return float(self.config.tier_idle_timeout_minutes[tier]) <= 0
+    def _keep_warm(self, session_name: str, worker: Any = None) -> bool:
+        """A session stays warm when its pool's idle timeout is 0."""
+        record = self.state.sessions.get(session_name) or {}
+        pool_name = record.get("pool")
+        if not pool_name and worker is not None:
+            # A session adopted without state: its pool owns a listened queue.
+            for queue in self._listened_queues(worker, session_name):
+                pool = self.config.pool_for_queue(queue)
+                if pool is not None:
+                    pool_name = pool.name
+                    break
+        return self.config.is_keep_warm(str(pool_name) if pool_name else None)
 
     def _session_of(self, worker: Any) -> str:
         worker_id = str(_get(worker, "id") or "")
@@ -441,7 +449,7 @@ class PoolMonitor:
                 continue
             name = self._session_of(worker)
             tier = self._tier_of(worker, name, hardware)
-            if not self._keep_warm(tier):
+            if not self._keep_warm(name, worker):
                 continue
             idle_since = (self.state.sessions.get(name) or {}).get("idle_since")
             if not idle_since:
@@ -521,7 +529,7 @@ class PoolMonitor:
         names = _queue_names_of(worker)
         if not names:
             names = [str(q) for q in (self.state.sessions.get(name) or {}).get("queues") or []]
-        return names or list(self.config.queues)
+        return names or self.config.all_queues()
 
     # -- ClearML monitor task --------------------------------------------
 

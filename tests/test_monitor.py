@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from clearml_colab_autoscaler.colab_cli import ColabUsage
-from clearml_colab_autoscaler.config import ScalerConfig
+from clearml_colab_autoscaler.config import PoolConfig, ScalerConfig
 from clearml_colab_autoscaler.monitor import (
     GPU_METRIC_HASH,
     ClearMLTaskLogHandler,
@@ -62,7 +62,10 @@ def test_monitor_reports_balance_burn_utilization_and_gpu_power(tmp_path: Path) 
     assert GPU_METRIC_HASH == hashlib.md5(b":monitor:gpu").hexdigest()
     monitor, api, state, clock = make_monitor(
         tmp_path,
-        tier_idle_timeout_minutes={"T4": 0},
+        pools=[
+            PoolConfig("l4", ["q0"], ["L4"]),
+            PoolConfig("t4", ["q1"], ["T4"], idle_timeout_minutes=0),
+        ],
     )
     busy_l4 = worker("cml-colab:gpu:L4:cml-colab-l4-a1", task=NS(id="task-1"), queues=("q0",))
     idle_t4 = worker("cml-colab:gpu:T4:cml-colab-t4-b2", queues=("q1",))
@@ -147,7 +150,7 @@ def test_monitor_distinguishes_scheduling_fault_vs_demand_drought(
 ) -> None:
     monitor, api, state, clock = make_monitor(
         tmp_path,
-        tier_idle_timeout_minutes={"T4": 0, "L4": 0},
+        pools=[PoolConfig("main", ["q0", "q1"], ["L4", "T4"], idle_timeout_minutes=0)],
         warm_idle_alert_minutes=15,
     )
     now = clock["now"]

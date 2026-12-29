@@ -42,8 +42,11 @@ def write_config(tmp_path: Path, extra: str = "", root_extra: str = "") -> Path:
         f"worker_web_server: {PUBLIC}\n"
         f"worker_files_server: {PUBLIC}\n" + root_extra + "colab:\n"
         "  bin: colab\n"
+        "pools:\n"
+        "  - name: main\n"
+        "    queues: [alpha, beta]\n"
+        "    tiers: [L4, T4]\n"
         "scaler:\n"
-        "  queues: [alpha, beta]\n"
         f"  state_dir: {tmp_path / 'state'}\n" + extra,
         encoding="utf-8",
     )
@@ -253,6 +256,7 @@ def test_doctor_passes_on_a_healthy_setup(
         "colab_bin": doctor.PASS,
         "clearml_api": doctor.PASS,
         "clearml_queues": doctor.PASS,
+        "pools": doctor.PASS,
         "worker_api_url": doctor.PASS,
         "worker_web_url": doctor.PASS,
         "worker_files_url": doctor.PASS,
@@ -332,8 +336,11 @@ def test_unconfigured_worker_urls_fall_back_and_warn(
         "api_server: http://apiserver:8008\n"
         "colab:\n"
         "  bin: colab\n"
+        "pools:\n"
+        "  - name: main\n"
+        "    queues: [alpha]\n"
+        "    tiers: [L4]\n"
         "scaler:\n"
-        "  queues: [alpha]\n"
         f"  state_dir: {tmp_path / 'state'}\n",
         encoding="utf-8",
     )
@@ -532,6 +539,7 @@ def test_status_prints_a_read_only_fleet_view(
             "active_assignments": 2,
             "managed_sessions": 1,
             "unmanaged_sessions": 1,
+            "limits": "max_tpu 1",
             "error": None,
         }
     ]

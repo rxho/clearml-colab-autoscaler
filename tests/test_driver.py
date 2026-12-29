@@ -51,7 +51,6 @@ def make_driver(**overrides: object) -> ColabDriver:
         "worker_api_server": "https://clearml-api.example",
         "worker_web_server": "https://clearml.example",
         "worker_files_server": "https://clearml-files.example",
-        "queues": list(QUEUES),
         "cli": cli,
         "keepalive_manager": keepalive,
     }
@@ -103,15 +102,18 @@ def test_from_config_does_not_open_a_clearml_session(monkeypatch: pytest.MonkeyP
             "access_key": "access-key",
             "secret_key": "super-secret-value",
             "session_prefix": "cml-colab-",
-            "queues": QUEUES,
-            "tier_fallback": ["L4", "G4", "T4"],
-            "max_account_l4": 2,
+            "tier_limits": {"L4": 2},
+            "max_account_gpu": None,
+            "max_account_tpu": 1,
         }
     )
     assert isinstance(driver, CloudDriver)
     assert driver.kind() == "Colab"
     assert driver.worker_api_server == "https://clearml-api.example"
     assert driver.workers_prefix == "cml-colab"
+    assert driver.tier_limits == {"L4": 2}
+    assert driver.max_account_gpu is None
+    assert driver.max_account_tpu == 1
 
 
 def test_worker_id_matches_clearml_regex() -> None:
@@ -167,8 +169,8 @@ def test_tier_fallback_on_allocation_errors() -> None:
     driver.keepalive_manager.start.assert_called_once_with(session_name)
 
 
-def test_l4_cap_counts_unmanaged_sibling_sessions() -> None:
-    driver = make_driver(max_account_l4=2)
+def test_tier_limit_counts_unmanaged_sibling_sessions() -> None:
+    driver = make_driver(tier_limits={"L4": 2})
     cli = driver.cli
     cli.list_sessions.return_value = [
         ColabSession("manual-l4", "ep-1", "L4", "standard", "GPU"),
@@ -292,13 +294,13 @@ def test_spin_down_retries_verification_once() -> None:
     driver.keepalive_manager.stop.assert_called_once_with("cml-colab-l4-abc123")
 
 
-def test_anonymous_l4_counts_toward_cap_and_is_prefix_guarded() -> None:
+def test_anonymous_l4_counts_toward_resource_tier_limit_and_is_prefix_guarded() -> None:
     from clearml_colab_autoscaler.colab_cli import parse_sessions
 
     parsed = parse_sessions("[?] ep-orphan | Hardware: L4 | Shape: Standard | Variant: GPU\n")
     assert parsed[0].name == "?"
     assert parsed[0].hardware == "L4"
-    driver = make_driver(max_account_l4=2)
+    driver = make_driver()
     cli = driver.cli
     cli.list_sessions.return_value = [
         parsed[0],
@@ -313,7 +315,7 @@ def test_anonymous_l4_counts_toward_cap_and_is_prefix_guarded() -> None:
     cli.create_session.side_effect = create_session
     _capture_exec(cli)
     session_name = driver.spin_up_worker(
-        {"tier_fallback": ["L4", "G4"], "queues": QUEUES},
+        {"tier_fallback": ["L4", "G4"], "queues": QUEUES, "tier_limits": {"L4": 2}},
         "cml-colab",
         "colab-p0",
         "",
@@ -622,40 +624,33 @@ def test_spin_up_tpu_respects_account_wide_cap() -> None:
 
 
 def test_resolve_queues_for_tier_never_leaks_cross_family_queues() -> None:
-    driver = make_driver(
-        queues=["gpu-q", "tpu-q"],
-        queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]},
-    )
-    resource = {"queues": ["gpu-q", "tpu-q"]}
+    driver = make_driver()
+    resource = {
+        "queues": ["gpu-q", "tpu-q"],
+        "tier_queues": {"V5E1": ["tpu-q"], "L4": ["gpu-q"]},
+    }
     assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-q") == ["tpu-q"]
-    assert driver.resolve_queues_for_tier(resource, "L4", "gpu-q") == ["gpu-q"]
-    # A same-family queue wins; the unknown-family request is not appended.
-    assert driver.resolve_queues_for_tier(resource, "V5E1", "other-q") == ["tpu-q"]
-    # When nothing matches the family, keep only the requested queue.
-    assert driver.resolve_queues_for_tier({"queues": ["gpu-q"]}, "V5E1", "other-q") == ["other-q"]
+    # Tier keys are matched case-insensitively.
+    assert driver.resolve_queues_for_tier(resource, "l4", "tpu-q") == ["gpu-q"]
+    # Without an entry for the tier, the plain queue list is used.
+    assert driver.resolve_queues_for_tier(resource, "T4", "gpu-q") == ["gpu-q", "tpu-q"]
+    assert driver.resolve_queues_for_tier({"queues": ["gpu-q"]}, "V5E1", "tpu-q") == [
+        "gpu-q",
+        "tpu-q",
+    ]
+    assert driver.resolve_queues_for_tier(None, "L4", "gpu-q") == ["gpu-q"]
 
 
-def test_resolve_queues_for_tier_never_infers_family_from_current_request() -> None:
-    # Regression: with only the TPU queues declared in queue_tier_fallback,
-    # gpu-mid-p1 inherits the global GPU default. resource["tier_fallback"]
-    # describes the tier being provisioned right now (["V5E1"]) and must never
-    # be used to guess another queue's family.
-    driver = make_driver(
-        queues=["gpu-mid-p1", "tpu-p1"],
-        tier_fallback=["L4"],
-        tier_queues={},
-        queue_tier_fallback={"tpu-p1": ["V5E1"]},
-    )
-    resource = {"tier_fallback": ["V5E1"], "queue_tier_fallback": {"tpu-p1": ["V5E1"]}}
-    assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1") == ["tpu-p1"]
-    assert "gpu-mid-p1" not in driver.resolve_queues_for_tier(resource, "V5E1", "tpu-p1")
+def test_resolve_queues_for_tier_ignores_other_tier_entries() -> None:
+    # Only the entry of the tier being provisioned counts; a GPU entry never
+    # widens a TPU worker's queue list.
+    driver = make_driver()
+    resource = {"tier_queues": {"L4": ["gpu-q"]}}
+    assert driver.resolve_queues_for_tier(resource, "V5E1", "tpu-q") == ["tpu-q"]
 
 
 def test_concurrent_spin_up_metadata_is_thread_safe() -> None:
-    driver = make_driver(
-        queues=["gpu-q", "tpu-q"],
-        queue_tier_fallback={"gpu-q": ["L4"], "tpu-q": ["V5E1"]},
-    )
+    driver = make_driver()
     cli = driver.cli
     cli.list_sessions.return_value = []
     cli.create_session.return_value = CommandResult(0, "ready", "")
@@ -670,7 +665,7 @@ def test_concurrent_spin_up_metadata_is_thread_safe() -> None:
 
     def allocate(queue_name: str, tier: str) -> None:
         sessions[queue_name] = driver.spin_up_worker(
-            {"tier_fallback": [tier], "queue_tier_fallback": driver.queue_tier_fallback},
+            {"tier_fallback": [tier], "tier_queues": {tier: [queue_name]}},
             "cml-colab",
             queue_name,
             "",
@@ -906,8 +901,8 @@ def test_failover_to_next_account_in_same_call() -> None:
     assert clis["b"].exec_file.call_args.args[0] == name
     clis["a"].exec_file.assert_not_called()
 
-    # a is at its L4 cap -> b.
-    driver, clis = _multi_driver(account_a={"max_l4": 1})
+    # a is at its L4 tier limit -> b.
+    driver, clis = _multi_driver(account_a={"tier_limits": {"L4": 1}})
     clis["a"].list_sessions.return_value = [
         ColabSession("cml-colab-l4-old", "ep-a", "L4", "standard", "GPU", "a")
     ]
@@ -1074,3 +1069,87 @@ def test_multi_account_round_robin_advances_once_across_multi_tier_call() -> Non
     order.clear()
     assert driver.spin_up_worker({"tier_fallback": ["G4", "A100"]}, "cml-colab", "q", "") is None
     assert order == ["b:G4", "a:G4", "b:A100", "a:A100"]
+
+
+def _record_attempts(cli: MagicMock) -> list[str]:
+    attempted: list[str] = []
+
+    def create_session(name: str, tier: str, high_mem: bool = False) -> CommandResult:
+        attempted.append(tier)
+        return CommandResult(0, "ready", "")
+
+    cli.create_session.side_effect = create_session
+    _capture_exec(cli)
+    return attempted
+
+
+def test_max_account_gpu_counts_every_tier_and_blocks_all_gpu_tiers() -> None:
+    driver = make_driver(max_account_gpu=2)
+    cli = driver.cli
+    cli.list_sessions.return_value = [
+        ColabSession("manual-t4", "ep-1", "T4", "standard", "GPU"),
+        ColabSession("manual-a100", "ep-2", "A100", "standard", "GPU"),
+    ]
+    attempted = _record_attempts(cli)
+    assert driver.spin_up_worker({"tier_fallback": ["L4", "G4"]}, "cml-colab", "q", "") is None
+    assert attempted == []
+    # A TPU session is not a GPU session: the TPU cap has its own counter.
+    cli.list_sessions.return_value.append(
+        ColabSession("manual-v5e", "ep-3", "V5E1", "standard", "TPU")
+    )
+    assert driver.spin_up_worker({"tier_fallback": ["L4"]}, "cml-colab", "q", "") is None
+    # Three sessions, two of them GPU: one slot is left for a GPU tier.
+    cli.list_sessions.return_value = [
+        ColabSession("manual-v5e", "ep-3", "V5E1", "standard", "TPU"),
+        ColabSession("manual-t4", "ep-1", "T4", "standard", "GPU"),
+    ]
+    name = driver.spin_up_worker({"tier_fallback": ["L4", "G4"]}, "cml-colab", "q", "")
+    assert attempted == ["L4"] and name is not None
+
+
+def test_max_account_tpu_defaults_to_one_and_none_is_unlimited() -> None:
+    driver = make_driver()
+    cli = driver.cli
+    cli.list_sessions.return_value = [ColabSession("manual-v5e", "ep-3", "V5E1", "standard", "TPU")]
+    attempted = _record_attempts(cli)
+    assert driver.spin_up_worker({"tier_fallback": ["V5E1"]}, "cml-colab", "q", "") is None
+    assert attempted == []
+    # The resource of a standalone run can lift the cap for this allocation.
+    name = driver.spin_up_worker(
+        {"tier_fallback": ["V5E1"], "max_account_tpu": None}, "cml-colab", "q", ""
+    )
+    assert attempted == ["V5E1"] and name is not None
+    unlimited = make_driver(max_account_tpu=None)
+    unlimited.cli.list_sessions.return_value = list(cli.list_sessions.return_value)
+    attempted = _record_attempts(unlimited.cli)
+    assert unlimited.spin_up_worker({"tier_fallback": ["V5E1"]}, "cml-colab", "q", "") is not None
+    assert attempted == ["V5E1"]
+
+
+def test_tier_limits_are_per_tier_and_normalize_keys() -> None:
+    driver = make_driver(tier_limits={"l4": 1, "a100": 1})
+    cli = driver.cli
+    cli.list_sessions.return_value = [ColabSession("manual-l4", "ep-1", "L4", "standard", "GPU")]
+    attempted = _record_attempts(cli)
+    name = driver.spin_up_worker({"tier_fallback": ["L4", "A100"]}, "cml-colab", "q", "")
+    assert attempted == ["A100"] and name is not None
+
+
+def test_tier_min_cu_balance_blocks_only_the_priced_tier() -> None:
+    driver = make_driver(tier_min_cu_balance={"G4": 100.0, "A100": 100.0, "H100": 150.0})
+    cli = driver.cli
+    cli.list_sessions.return_value = []
+    attempted = _record_attempts(cli)
+    resource = {
+        "tier_fallback": ["G4", "A100", "H100", "L4"],
+        "tier_min_cu_balance": {"G4": 100.0, "A100": 100.0, "H100": 150.0, "L4": 0.0},
+        "account_balances": {"default": 99.0},
+        "min_cu_balance": 0.0,
+    }
+    name = driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert attempted == ["L4"] and name is not None
+    attempted.clear()
+    # With no reading at all the floor cannot be judged, so nothing is blocked.
+    resource["account_balances"] = {}
+    driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert attempted == ["G4"]

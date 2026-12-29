@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -36,7 +37,7 @@ from .common import _SpinUpResult as _SpinUpResult
 from .common import _task_id as _task_id
 from .common import _watches as _watches
 from .common import as_timestamp as as_timestamp
-from .config import ScalerConfig
+from .config import PoolConfig, ScalerConfig
 from .driver import ColabDriver
 from .keepalive import KeepaliveManager
 from .monitor import PoolMonitor
@@ -58,7 +59,6 @@ from .webhooks import WebhookAlerter
 logger = logging.getLogger("clearml_colab_autoscaler.scaler")
 
 PREEMPT_REASON = "Preempted by higher-priority queue"
-_HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 
 
 class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, UsageMixin):
@@ -361,10 +361,9 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
                 )
             elif action.kind == "SPIN_UP_FAILED":
                 # No runtime came up, so there is no session to read the tier
-                # from; the queue's lane is the closest truthful label.
-                tiers = self.config.queue_tier_fallback.get(action.queue or "") or (
-                    self.config.tier_fallback
-                )
+                # from; the pool's tiers are the closest truthful label.
+                pool = self.config.pool_for_queue(action.queue or "")
+                tiers = pool.tiers if pool is not None else []
                 counted.append(("unknown", "/".join(str(tier).upper() for tier in tiers), "failed"))
         return counted
 
@@ -398,6 +397,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
                     "offline_since": None,
                     "tier": session.hardware,
                     "worker_id": "",
+                    "pool": (self.state.booting.get(session.name) or {}).get("pool"),
                 }
                 self.state.sessions[session.name] = record
             else:
@@ -433,7 +433,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             if name:
                 by_name[str(name)] = queue
         resolved: dict[str, Any] = {}
-        for name in self.config.queues:
+        for name in self.config.all_queues():
             queue = by_name.get(name)
             if queue is None:
                 self.logger.warning("configured queue %s was not returned by ClearML", name)
@@ -460,6 +460,13 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             if worker is None:
                 continue
             record = self.state.sessions.setdefault(name, {})
+            if not record.get("pool"):
+                # Adopted without state: the pool owns a listened queue.
+                pool = self._pool_name_for(
+                    list(self._listened_queues(worker)), record.get("tier", "")
+                )
+                if pool:
+                    record["pool"] = pool
             task_id = _task_id(worker)
             if task_id is not None:
                 record["idle_since"] = None
@@ -523,7 +530,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
     ) -> tuple[list[tuple[str, str, float]], list[ScalerAction]]:
         eligible: list[tuple[str, str, float]] = []
         actions: list[ScalerAction] = []
-        for queue_name in self.config.queues:
+        for queue_name in self.config.all_queues():
             queue = queues.get(queue_name)
             if queue is None:
                 continue
@@ -590,6 +597,13 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         occupied = self._occupied(sessions, booting, planned_down)
         active_inflight = self.inflight_lanes()
         slots = self.config.max_workers - len(occupied) - len(active_inflight)
+        pool_busy: Counter[str] = Counter()
+        for name in occupied:
+            pool_name = self._session_pool(name)
+            if pool_name:
+                pool_busy[pool_name] += 1
+        for lane in active_inflight:
+            pool_busy[lane] += 1
         by_queue: dict[str, list[tuple[str, str, float]]] = {}
         for item in eligible:
             by_queue.setdefault(item[0], []).append(item)
@@ -616,6 +630,18 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             unmet.append(queue_name)
             if pool_full or spun_up or slots <= 0:
                 continue
+            pool = self.config.pool_by_name(lane)
+            cap = pool.max_workers if pool is not None else None
+            if cap is not None and pool_busy[lane] >= cap:
+                # This pool is full; other pools may still have room.
+                actions.append(
+                    ScalerAction(
+                        "POOL_FULL",
+                        queue=queue_name,
+                        detail=f"pool {lane} already runs its max_workers {cap}",
+                    )
+                )
+                continue
             if lane in handled_lanes:
                 actions.append(
                     ScalerAction(
@@ -632,6 +658,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             if "SPIN_UP_STARTED" in kinds:
                 slots -= 1
                 active_inflight.add(lane)
+                pool_busy[lane] += 1
                 if slots <= 0:
                     break
                 continue
@@ -670,27 +697,58 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             return {}
         return known
 
+    def _session_pool(self, session_name: str) -> str | None:
+        """The pool a session belongs to, from the state kept at spin-up."""
+        for source in (self.state.sessions, self.state.booting):
+            record = source.get(session_name)
+            if record and record.get("pool"):
+                return str(record["pool"])
+        return None
+
+    def _pool_name_for(self, queues: list[str], tier: str) -> str | None:
+        """Name the pool a new worker of ``tier`` listening to ``queues`` serves.
+
+        An upgrade target listens to every pool that has its tier; it belongs
+        to that pool only when exactly one owns the tier.
+        """
+        owners = [pool.name for pool in self.config.pools if any(q in pool.queues for q in queues)]
+        if len(owners) == 1:
+            return owners[0]
+        by_tier = [pool.name for pool in self.config.pools if tier.upper() in pool.tiers]
+        return by_tier[0] if len(by_tier) == 1 else None
+
     def _spin_up_resource(
         self,
         tiers: list[str],
+        pool: PoolConfig | None = None,
         *,
         queues: list[str] | None = None,
         tier_queues: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
-        """Allocation hints shared by queue spin-up and the upgrade probe."""
+        if queues is None:
+            queues = pool.worker_queues() if pool is not None else []
+        if tier_queues is None:
+            tier_queues = (
+                {tier.upper(): self.config.worker_queues_for_pool(pool, tier) for tier in tiers}
+                if pool is not None
+                else {}
+            )
         return {
             "tier_fallback": list(tiers),
-            "tier_queues": dict(self.config.tier_queues if tier_queues is None else tier_queues),
-            "queues": list(self.config.queues if queues is None else queues),
+            "tier_queues": dict(tier_queues),
+            "queues": list(queues),
+            "pool_name": pool.name if pool is not None else None,
             "resource_name": self.config.resource_name,
             "tpu_resource_name": self.config.tpu_resource_name,
             "high_mem_tiers": list(self.config.high_mem_tiers),
-            "max_account_l4": self.config.max_account_l4,
+            "tier_limits": dict(self.config.tier_limits),
+            "max_account_gpu": self.config.max_account_gpu,
             "max_account_tpu": self.config.max_account_tpu,
-            "queue_tier_fallback": dict(self.config.queue_tier_fallback),
             "account_balances": self._known_account_balances(),
             "min_cu_balance": float(self.config.min_cu_balance),
-            "high_tier_min_cu_balance": float(self.config.high_tier_min_cu_balance),
+            "tier_min_cu_balance": {
+                tier.upper(): self.config.effective_min_cu_balance(tier, pool) for tier in tiers
+            },
             "account_selection_policy": self.config.account_selection_policy,
         }
 
@@ -700,7 +758,16 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         now: float,
     ) -> list[ScalerAction]:
         queue_name = eligible[0][0]
-        lane = self._queue_lane(queue_name)
+        pool = self.config.pool_for_queue(queue_name)
+        if pool is None:
+            return [
+                ScalerAction(
+                    "SPIN_UP_FAILED",
+                    queue=queue_name,
+                    detail="no pool owns this queue",
+                )
+            ]
+        lane = pool.name
         check_at = self._clock()
         remaining = self._lane_cooldown_remaining(lane, check_at)
         if remaining > 0:
@@ -711,17 +778,15 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
                     detail=f"lane={lane} spin-up cooldown {remaining:.1f}s remaining",
                 )
             ]
-        detail = (
-            f"queues={','.join(self.config.queues)} demand={len(eligible)} first_queue={queue_name}"
-        )
+        watched = ",".join(pool.worker_queues())
+        detail = f"queues={watched} demand={len(eligible)} first_queue={queue_name}"
         if self.dry_run:
             return [ScalerAction("WOULD_SPIN_UP", queue=queue_name, detail=detail)]
-        tiers = self.config.queue_tier_fallback.get(queue_name, self.config.tier_fallback)
-        tiers, guard = self._apply_balance_guard(queue_name, list(tiers))
+        tiers, guard = self._apply_balance_guard(queue_name, list(pool.tiers), pool)
         if guard is not None:
             return [guard]
         self._mark_lane_attempt(lane, check_at)
-        resource = self._spin_up_resource(tiers)
+        resource = self._spin_up_resource(tiers, pool)
         if self._async_spin_up:
             thread = threading.Thread(
                 target=self._run_async_spin_up,
@@ -895,11 +960,14 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             else:
                 metadata = self.driver.last_metadata or {}
         metadata = metadata or {}
-        queues = list(metadata.get("queues") or self.config.queues)
+        queues = list(metadata.get("queues") or self.config.all_queues())
+        tier = str(metadata.get("tier") or "")
+        pool_name = metadata.get("pool") or self._pool_name_for(queues, tier)
         self.state.booting[session_name] = {
             "started_at": now,
             "queues": queues,
-            "tier": metadata.get("tier", ""),
+            "tier": tier,
+            "pool": pool_name,
         }
         record = self.state.sessions.setdefault(
             session_name,
@@ -918,13 +986,15 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         record["queues"] = list(metadata.get("queues") or record.get("queues") or [])
         record["worker_id"] = metadata.get("worker_id", "")
         record["draining"] = False
+        record["pool"] = pool_name
         account = str(metadata.get("account") or "default")
         record["account"] = account
         self.state.booting[session_name]["account"] = account
 
     def _queue_lane(self, queue_name: str) -> str:
-        tiers = self.config.queue_tier_fallback.get(queue_name) or self.config.tier_fallback
-        return ",".join(str(tier) for tier in tiers)
+        """The backoff lane of a queue is the name of the pool that owns it."""
+        pool = self.config.pool_for_queue(queue_name)
+        return pool.name if pool is not None else queue_name
 
     def _lane_record(self, lane: str) -> dict[str, Any]:
         record = self.state.lane_backoff.get(lane)
@@ -964,59 +1034,60 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         self,
         queue_name: str,
         tiers: list[str],
+        pool: PoolConfig | None = None,
     ) -> tuple[list[str], ScalerAction | None]:
-        """Low CU balance: block all spin-ups, or only the high-cost tiers."""
+        """Drop every tier whose CU floor the known balances cannot pay.
+
+        A tier's floor is the strictest of the global, pool, and per-tier
+        floors. With several accounts a tier is dropped only once every
+        account reported and none can pay; partial readings defer to the
+        driver, which checks each account on its own.
+        """
+        if pool is None:
+            pool = self.config.pool_for_queue(queue_name)
         usage = self.state.last_usage
         if not usage:
             return tiers, None
         balance = float(usage.get("balance") or 0.0)
-        floor = float(self.config.min_cu_balance)
         multi = getattr(self.driver, "is_multi_account", False)
         balances = self._account_balances()
         known = self._known_account_balances()
-        # With several accounts the pool is only starved once every account has
-        # reported and NO account can pay; partial readings defer to the driver,
-        # while legacy aggregate-only state still uses last_usage.
-        blocked = False
-        if floor > 0:
-            if balances:
-                blocked = not any(value >= floor for value in balances.values())
-            elif not (multi and known):
-                blocked = balance < floor
-        if blocked:
+        kept: list[str] = []
+        dropped: list[str] = []
+        floors: list[str] = []
+        for tier in tiers:
+            floor = self.config.effective_min_cu_balance(tier, pool)
+            if floor <= 0:
+                kept.append(tier)
+            elif balances:
+                (kept if any(value >= floor for value in balances.values()) else dropped).append(
+                    tier
+                )
+                floors.append(f"{str(tier).upper()}={floor:.2f}")
+            elif multi and known:
+                kept.append(tier)
+            elif balance >= floor:
+                kept.append(tier)
+            else:
+                dropped.append(tier)
+                floors.append(f"{str(tier).upper()}={floor:.2f}")
+        if not kept:
             return [], ScalerAction(
                 "SKIP_LOW_BALANCE",
                 queue=queue_name,
-                detail=f"balance {balance:.2f} CU is below min_cu_balance {floor:.2f}",
+                detail=(
+                    f"balance {balance:.2f} CU is below the floor for "
+                    f"{','.join(str(tier).upper() for tier in dropped)}"
+                ),
             )
-        high_floor = float(self.config.high_tier_min_cu_balance)
-        strip_high = False
-        if high_floor > 0:
-            if balances:
-                strip_high = not any(value >= high_floor for value in balances.values())
-            elif not (multi and known):
-                strip_high = balance < high_floor
-        if strip_high:
-            kept = [tier for tier in tiers if str(tier).upper() not in _HIGH_COST_TIERS]
-            dropped = [tier for tier in tiers if str(tier).upper() in _HIGH_COST_TIERS]
-            if not kept:
-                return [], ScalerAction(
-                    "SKIP_LOW_BALANCE",
-                    queue=queue_name,
-                    detail=(
-                        f"balance {balance:.2f} CU is below high_tier_min_cu_balance "
-                        f"{high_floor:.2f} and no low-cost tier remains"
-                    ),
-                )
-            if dropped:
-                self.logger.info(
-                    "balance %.2f CU below high-tier floor %.2f; skipping tiers %s",
-                    balance,
-                    high_floor,
-                    ",".join(dropped),
-                )
-            return kept, None
-        return tiers, None
+        if dropped:
+            self.logger.info(
+                "balance %.2f CU below the floor (%s); skipping tiers %s",
+                balance,
+                " ".join(floors),
+                ",".join(str(tier).upper() for tier in dropped),
+            )
+        return kept, None
 
     def _monitor_due(self, now: float) -> bool:
         last = self.state.last_monitor_at
@@ -1124,7 +1195,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
     def _running_queue_name(self, worker: Any, queues: dict[str, Any]) -> str:
         queue = _get(worker, "queue")
         name = _queue_name(queue)
-        known = set(self.config.queues) | set(self.config.preemptible_queues)
+        known = set(self.config.all_queues()) | set(self.config.preemptible_queues)
         if name in known:
             return name
         queue_id = name if isinstance(queue, str) else str(_get(queue, "id") or "")
@@ -1146,7 +1217,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
     ) -> None:
         if sessions is None:
             self.logger.info(
-                "tick summary dry_run=%s sessions=unknown managed=unknown active_l4=unknown "
+                "tick summary dry_run=%s sessions=unknown managed=unknown active_gpu=unknown "
                 "active_tpu=unknown inflight=%s online_managed=%s online_external=%s "
                 "pending=unknown "
                 "actions=%s",
@@ -1159,15 +1230,15 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             return
         prefix = self.config.session_prefix
         managed_sessions = [session for session in sessions if session.name.startswith(prefix)]
-        active_l4 = sum(1 for session in sessions if session.hardware.strip().upper() == "L4")
         active_tpu = sum(1 for session in sessions if session.is_tpu)
+        active_gpu = len(sessions) - active_tpu
         self.logger.info(
-            "tick summary dry_run=%s sessions=%s managed=%s active_l4=%s active_tpu=%s "
+            "tick summary dry_run=%s sessions=%s managed=%s active_gpu=%s active_tpu=%s "
             "inflight=%s online_managed=%s online_external=%s pending=%s actions=%s",
             self.dry_run,
             len(sessions),
             len(managed_sessions),
-            active_l4,
+            active_gpu,
             active_tpu,
             len(self.inflight_lanes()),
             len(managed),
@@ -1199,7 +1270,7 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         stored = (self.state.sessions.get(session_name) or {}).get("queues") or []
         if stored:
             return [str(queue) for queue in stored]
-        return list(self.config.queues)
+        return self.config.all_queues()
 
     def _listens_to(self, worker: Any, queue_name: str) -> bool:
         return queue_name in self._listened_queues(worker)
@@ -1210,22 +1281,18 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         stored = info.get("queues") or session.get("queues") or []
         if stored:
             return queue_name in stored
-        return queue_name in self.config.queues
+        return queue_name in self.config.all_queues()
 
     def _session_tier(self, session_name: str) -> str:
         record = self.state.sessions.get(session_name) or {}
         return str(record.get("tier") or "").upper()
 
     def _idle_timeout_seconds(self, session_name: str) -> float:
-        tier = self._session_tier(session_name)
-        minutes = self.config.tier_idle_timeout_minutes.get(tier, self.config.idle_timeout_minutes)
+        minutes = self.config.effective_idle_timeout_minutes(self._session_pool(session_name))
         return float(minutes) * 60.0
 
     def _keep_warm(self, session_name: str) -> bool:
-        tier = self._session_tier(session_name)
-        if tier not in self.config.tier_idle_timeout_minutes:
-            return False
-        return self.config.tier_idle_timeout_minutes[tier] <= 0
+        return self.config.is_keep_warm(self._session_pool(session_name))
 
     def _observe_task(self, session_name: str, task_id: str, now: float) -> None:
         observed = self.state.task_observations.setdefault(session_name, {})

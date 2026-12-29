@@ -18,7 +18,12 @@ from clearml_colab_autoscaler.colab_cli import (
     ColabTransientError,
     ColabUsage,
 )
-from clearml_colab_autoscaler.config import ColabAccountConfig, ScalerConfig, load_config
+from clearml_colab_autoscaler.config import (
+    ColabAccountConfig,
+    PoolConfig,
+    ScalerConfig,
+    load_config,
+)
 from clearml_colab_autoscaler.driver import ColabDriver
 from clearml_colab_autoscaler.observability import MetricsStore, snapshot_from_pool
 from clearml_colab_autoscaler.scaler import PREEMPT_REASON, ColabPoolScaler
@@ -79,6 +84,26 @@ def _entry(clock: Clock, task_id: str, waited: float) -> NS:
     return NS(task=task_id, added=_aware(clock, waited))
 
 
+LEGACY_FALLBACK = ["L4", "G4", "T4"]
+
+
+def legacy_pools(queues: list[str], qtf: dict[str, list[str]] | None = None) -> list[PoolConfig]:
+    """One pool per tier list, named after its tiers so lanes keep short names.
+
+    Many tests describe a layout as queues plus the tiers each queue may
+    request. This builds the equivalent pools; pools that share a tier list
+    become one pool, in order of first appearance.
+    """
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for queue in queues:
+        tiers = tuple(str(tier).upper() for tier in (qtf or {}).get(queue, LEGACY_FALLBACK))
+        groups.setdefault(tiers, []).append(queue)
+    return [
+        PoolConfig(name=",".join(tiers), queues=group, tiers=list(tiers))
+        for tiers, group in groups.items()
+    ]
+
+
 def make_scaler(
     tmp_path: Path,
     clock: Clock,
@@ -116,13 +141,34 @@ def make_scaler(
     api.workers.get_all.return_value = list(workers or [])
     api.queues.get_all.return_value = list(queues or [])
     api.tasks.get_by_id.return_value = NS(tags=["preemptible"])
-    values: dict[str, object] = {
-        "state_dir": str(tmp_path),
-        "queues": ["colab-p0", "colab-p1", "colab-p2"],
-    }
+    values: dict[str, object] = {"state_dir": str(tmp_path)}
     values.setdefault("async_spin_up", False)
     values.setdefault("monitor_forward_logs", False)
+    # The preemption tests rely on the old fixed lanes; pools make these opt-in.
+    values.setdefault("high_priority_queues", ["colab-p0"])
+    values.setdefault("preemptible_queues", ["colab-p2"])
     values.update(config_overrides)
+    if "pools" not in values:
+        values["pools"] = legacy_pools(
+            values.pop("queues", ["colab-p0", "colab-p1", "colab-p2"]),
+            values.pop("queue_tier_fallback", None),
+        )
+    if "high_priority_queues" not in values and any(
+        queue not in pool.queues for pool in values["pools"] for queue in ("colab-p0",)
+    ):
+        values["high_priority_queues"] = []
+        values["preemptible_queues"] = []
+    # The old high-tier floor is now three per-tier floors.
+    if "high_tier_min_cu_balance" in values:
+        high = float(values.pop("high_tier_min_cu_balance"))
+        values["tier_min_cu_balance"] = {tier: high for tier in ("G4", "A100", "H100")}
+    values.pop("tier_queues", None)
+    idle = values.pop("tier_idle_timeout_minutes", None)
+    if idle:
+        for pool in values["pools"]:
+            timeouts = [idle[tier] for tier in pool.tiers if tier in idle]
+            if timeouts:
+                pool.idle_timeout_minutes = float(timeouts[0])
     config = ScalerConfig(**values)  # type: ignore[arg-type]
     scaler = ColabPoolScaler(config, driver, api, keepalive, clock=clock)
     return scaler, cli, api
@@ -135,19 +181,22 @@ def _kinds(scaler: ColabPoolScaler) -> list[str]:
 def test_example_config_loads_without_secrets() -> None:
     config = load_config(ROOT / "config.example.yaml", environ={})
     assert config.session_prefix == "cml-colab-"
-    assert config.queues[0] == "gpu-high-p0"
-    assert config.queue_tier_fallback["gpu-low-p0"] == ["T4"]
-    assert config.tier_queues["L4"][0] == "gpu-upgrade"
-    assert config.tier_queues["V5E1"] == ["tpu-p0", "tpu-p1"]
-    assert config.tier_idle_timeout_minutes == {
-        "L4": 0,
-        "G4": 20,
-        "A100": 15,
-        "H100": 10,
-        "T4": 15,
-        "V5E1": 5,
-        "V6E1": 5,
-    }
+    assert [pool.name for pool in config.pools] == ["gpu-high", "gpu-mid", "gpu-low", "tpu"]
+    assert config.all_queues()[0] == "gpu-high-p0"
+    assert config.pool_for_queue("gpu-low-p0").tiers == ["T4"]  # type: ignore[union-attr]
+    assert config.pool_by_name("gpu-mid").extra_queues == ["gpu-low-p0", "gpu-low-p1"]  # type: ignore[union-attr]
+    assert config.worker_queues_for_pool(config.pool_by_name("gpu-mid"), "L4") == [  # type: ignore[arg-type]
+        "gpu-mid-p0",
+        "gpu-mid-p1",
+        "gpu-low-p0",
+        "gpu-low-p1",
+    ]
+    assert config.pool_for_queue("tpu-p0").tiers == ["V5E1"]  # type: ignore[union-attr]
+    # Only the L4 pool is kept warm; the others drain after their own timeout.
+    assert config.is_keep_warm("gpu-mid")
+    assert config.effective_idle_timeout_minutes("gpu-high") == 15
+    assert config.effective_idle_timeout_minutes("tpu") == 5
+    assert config.effective_idle_timeout_minutes("default") == 15
     assert config.high_priority_queues == [
         "gpu-high-p0",
         "gpu-mid-p0",
@@ -171,16 +220,16 @@ def test_example_config_loads_without_secrets() -> None:
     assert config.tier_cu_per_hour["V5E1"] == 3.43
     assert config.tier_cu_per_hour["V6E1"] == 6.0
     assert "V5E1" not in config.tier_tdp_watts
-    assert config.queue_tier_fallback["tpu-p0"] == ["V5E1"]
     assert config.max_worker_age_hours == 15
     assert config.enable_gpu_upgrade is False
     assert config.secret_key == ""
-    assert config.max_account_l4 == 2
+    assert config.max_account_gpu is None
+    assert config.tier_limits == {}
     assert config.max_alloc_backoff_seconds == 120
     assert config.upgrade_stop_grace_seconds == 240
     assert config.enable_monitor is True
     assert config.min_cu_balance == 0
-    assert config.high_tier_min_cu_balance == 0
+    assert config.tier_min_cu_balance == {}
     assert config.tier_tdp_watts["L4"] == 72
     assert config.tier_cu_per_hour["H100"] == 18
 
@@ -193,12 +242,14 @@ def test_env_overrides_yaml(tmp_path: Path) -> None:
         environ={
             "COLAB_SCALER_MAX_WORKERS": "4",
             "CLEARML_API_SECRET_KEY": "env-secret-value",
-            "COLAB_SCALER_QUEUES": "colab-p0,colab-p1",
+            "COLAB_SCALER_POOLS": '[{"name": "gpu", "queues": ["colab-p0", "colab-p1"], '
+            '"tiers": ["L4"]}]',
         },
     )
     assert config.max_workers == 4
     assert config.secret_key == "env-secret-value"
-    assert config.queues == ["colab-p0", "colab-p1"]
+    assert config.all_queues() == ["colab-p0", "colab-p1"]
+    assert config.pool_for_queue("colab-p1").tiers == ["L4"]  # type: ignore[union-attr]
 
 
 def test_free_worker_grace_suppresses_spin_up(tmp_path: Path) -> None:
@@ -706,8 +757,7 @@ def test_queue_supply_does_not_mix_unrelated_tiers(tmp_path: Path) -> None:
         workers=[high],
         queues=api_queues,
     )
-    scaler.config.queues = ["gpu-high-p0", "gpu-low-p0"]
-    scaler.config.queue_tier_fallback = {"gpu-low-p0": ["T4"]}
+    scaler.config.pools = legacy_pools(["gpu-high-p0", "gpu-low-p0"], {"gpu-low-p0": ["T4"]})
     scaler.tick()
     cli.create_session.assert_called_once()
     assert cli.create_session.call_args.args[1] == "T4"
@@ -728,7 +778,7 @@ def test_unrelated_pending_does_not_keep_an_idle_lane(tmp_path: Path) -> None:
         workers=[high],
         queues=[_queue("gpu-high-p0"), _queue("gpu-low-p1", [_entry(clock, "low-task", 5)])],
     )
-    scaler.config.queues = ["gpu-high-p0", "gpu-low-p1"]
+    scaler.config.pools = legacy_pools(["gpu-high-p0", "gpu-low-p1"], None)
     scaler.tick()
     cli.stop_session.assert_not_called()
     clock.advance(15 * 60 + 1)
@@ -1006,7 +1056,7 @@ def test_draining_worker_is_not_reused_and_upgrade_queue_is_prepended(tmp_path: 
         "task_started_at": clock.t - 300,
     }
     api.tasks.get_by_id.return_value = NS(id="old-task", tags=["migratable"], status="in_progress")
-    scaler.config.tier_queues = {"L4": ["gpu-mid-p0"]}
+    scaler.config.pools = legacy_pools(["gpu-mid-p0"], {"gpu-mid-p0": ["L4"]})
     scaler.driver.spin_up_worker = spin_up  # type: ignore[method-assign]
     scaler.tick()
     resource = seen["resource"]
@@ -1043,8 +1093,11 @@ def test_failed_upgrade_probe_leaves_the_source_running(tmp_path: Path) -> None:
 
 def test_negative_tier_idle_timeout_is_rejected(tmp_path: Path) -> None:
     path = tmp_path / "bad.yaml"
-    path.write_text("scaler:\n  tier_idle_timeout_minutes:\n    L4: -1\n", encoding="utf-8")
-    with pytest.raises(Exception, match="tier_idle_timeout_minutes"):
+    path.write_text(
+        "pools:\n  - name: main\n    queues: [q]\n    tiers: [L4]\n    idle_timeout_minutes: -1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception, match="idle_timeout_minutes"):
         load_config(path, environ={})
 
 
@@ -1139,11 +1192,13 @@ def test_failed_high_tier_does_not_starve_mid_tier(tmp_path: Path) -> None:
         _queue(mid, [_entry(clock, "task-mid", 40)]),
     ]
     scaler, cli, _api = make_scaler(tmp_path, clock, queues=api_queues, max_workers=2)
-    scaler.config.queues = [high, mid]
-    scaler.config.queue_tier_fallback = {
-        high: ["G4", "A100", "H100"],
-        mid: ["L4"],
-    }
+    scaler.config.pools = legacy_pools(
+        [high, mid],
+        {
+            high: ["G4", "A100", "H100"],
+            mid: ["L4"],
+        },
+    )
 
     def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
         if tier.upper() in {"G4", "A100", "H100"}:
@@ -1166,11 +1221,13 @@ def test_failed_high_tier_does_not_starve_mid_tier(tmp_path: Path) -> None:
         _queue(mid, [_entry(clock2, "task-mid", 40)]),
     ]
     scaler2, cli2, _api2 = make_scaler(cooled, clock2, queues=cooled_queues, max_workers=2)
-    scaler2.config.queues = [high, mid]
-    scaler2.config.queue_tier_fallback = {
-        high: ["G4", "A100", "H100"],
-        mid: ["L4"],
-    }
+    scaler2.config.pools = legacy_pools(
+        [high, mid],
+        {
+            high: ["G4", "A100", "H100"],
+            mid: ["L4"],
+        },
+    )
     scaler2.state.lane_backoff["G4,A100,H100"] = {
         "last_spin_attempt_at": clock2.t,
         "consecutive_alloc_failures": 4,
@@ -1247,11 +1304,13 @@ def test_low_balance_guard_blocks_spin_up_and_high_tier_guard_preserves_mid_low(
         max_workers=2,
         enable_monitor=False,
     )
-    scaler2.config.queues = ["gpu-high-p1", "gpu-mid-p1"]
-    scaler2.config.queue_tier_fallback = {
-        "gpu-high-p1": ["G4", "A100", "H100"],
-        "gpu-mid-p1": ["L4"],
-    }
+    scaler2.config.pools = legacy_pools(
+        ["gpu-high-p1", "gpu-mid-p1"],
+        {
+            "gpu-high-p1": ["G4", "A100", "H100"],
+            "gpu-mid-p1": ["L4"],
+        },
+    )
     scaler2.state.last_usage = {
         "balance": 50.0,
         "usage_rate": 6.0,
@@ -1272,7 +1331,7 @@ def test_low_balance_guard_blocks_spin_up_and_high_tier_guard_preserves_mid_low(
         high_tier_min_cu_balance=100.0,
         enable_monitor=False,
     )
-    scaler3.config.queue_tier_fallback = {"colab-p0": ["G4", "L4"]}
+    scaler3.config.pools = legacy_pools(["colab-p0"], {"colab-p0": ["G4", "L4"]})
     scaler3.state.last_usage = {
         "balance": 50.0,
         "usage_rate": 6.0,
@@ -1495,11 +1554,13 @@ def test_slow_spin_up_records_post_call_cooldown_timestamp(tmp_path: Path) -> No
         _queue(mid, [_entry(clock, "task-mid", 40)]),
     ]
     scaler, cli, _api = make_scaler(tmp_path, clock, queues=api_queues, max_workers=2)
-    scaler.config.queues = [high, mid]
-    scaler.config.queue_tier_fallback = {
-        high: ["G4", "A100", "H100"],
-        mid: ["L4"],
-    }
+    scaler.config.pools = legacy_pools(
+        [high, mid],
+        {
+            high: ["G4", "A100", "H100"],
+            mid: ["L4"],
+        },
+    )
     mid_should_succeed = False
 
     def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
@@ -1712,11 +1773,13 @@ def test_gpu_lane_failure_does_not_block_tpu_spin_up(tmp_path: Path) -> None:
         "worker_id": "cml-colab:gpu:L4:cml-colab-l4-g1",
         "queues": ["gpu-mid-p1"],
     }
-    scaler.config.queues = ["gpu-mid-p1", "tpu-p1"]
-    scaler.config.queue_tier_fallback = {
-        "gpu-mid-p1": ["L4"],
-        "tpu-p1": ["V5E1"],
-    }
+    scaler.config.pools = legacy_pools(
+        ["gpu-mid-p1", "tpu-p1"],
+        {
+            "gpu-mid-p1": ["L4"],
+            "tpu-p1": ["V5E1"],
+        },
+    )
 
     def create_session(name: str, tier: str, high_mem: bool = False) -> NS:
         if tier == "L4":
@@ -1915,8 +1978,7 @@ def _async_scaler(
         enable_monitor=False,
         async_spin_up=True,
     )
-    scaler.config.queues = queues
-    scaler.config.queue_tier_fallback = qtf
+    scaler.config.pools = legacy_pools(queues, qtf)
     fake = MagicMock()
     scaler.driver = fake
     fake.list_all_sessions.return_value = []
@@ -2098,7 +2160,7 @@ def test_cli_once_forces_synchronous_spin_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "config.yaml"
-    path.write_text("scaler:\n  queues: [q0]\n", encoding="utf-8")
+    path.write_text("pools:\n  - name: main\n    queues: [q0]\n    tiers: [L4]\n", encoding="utf-8")
     fake = MagicMock()
     captured: dict[str, object] = {}
 
@@ -2140,8 +2202,7 @@ def test_tick_reaps_late_tpu_orphan_and_releases_account_cap(tmp_path: Path) -> 
         max_account_tpu=1,
         spin_up_cooldown_seconds=30,
     )
-    scaler.config.queues = ["tpu-p1"]
-    scaler.config.queue_tier_fallback = {"tpu-p1": ["V5E1"]}
+    scaler.config.pools = legacy_pools(["tpu-p1"], {"tpu-p1": ["V5E1"]})
     active: list[ColabSession] = []
     cli.list_sessions.side_effect = lambda: list(active)
     cli.create_session.side_effect = ColabAllocationError("timed out")
@@ -2172,8 +2233,8 @@ def test_tick_reaps_late_tpu_orphan_and_releases_account_cap(tmp_path: Path) -> 
 
 
 ACCOUNT_OPTIONS = [
-    ColabAccountConfig(name="a", credentials_file="/etc/colab/a.json", max_l4=1, max_tpu=1),
-    ColabAccountConfig(name="b", credentials_file="/etc/colab/b.json", max_l4=1, max_tpu=1),
+    ColabAccountConfig(name="a", credentials_file="/etc/colab/a.json", max_gpu=1, max_tpu=1),
+    ColabAccountConfig(name="b", credentials_file="/etc/colab/b.json", max_gpu=1, max_tpu=1),
 ]
 
 
@@ -2195,8 +2256,7 @@ def _multi_scaler(
         accounts=list(ACCOUNT_OPTIONS),
         **overrides,
     )
-    scaler.config.queues = queues
-    scaler.config.queue_tier_fallback = qtf
+    scaler.config.pools = legacy_pools(queues, qtf)
     # make_scaler builds a single-account driver; rebuild it from the config so
     # the accounts become real slots, then swap in mocks per account.
     driver = ColabDriver.from_scaler_config(scaler.config, keepalive_manager=scaler.keepalive)
@@ -2657,7 +2717,7 @@ def test_partial_usage_fetch_does_not_trip_the_cost_fuse_or_alert(
     scaler, clis = _usage_pool(tmp_path, clock)
     scaler.config.enable_monitor = True
     scaler.config.min_cu_balance = 100.0
-    scaler.config.high_tier_min_cu_balance = 500.0
+    scaler.config.tier_min_cu_balance = {"G4": 500.0, "A100": 500.0, "H100": 500.0}
     scaler.monitor.report = MagicMock()
     sent: list[dict[str, object]] = []
     alerter = WebhookAlerter(

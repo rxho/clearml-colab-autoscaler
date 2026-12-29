@@ -90,7 +90,8 @@ class OrphanRecoveryMixin:
         self.state.recently_stopped_workers[worker_id] = {
             "session_name": session_name,
             "stopped_at": self._clock(),
-            "queues": list(record.get("queues") or self.config.queues),
+            "queues": list(record.get("queues") or self.config.all_queues()),
+            "pool": record.get("pool"),
         }
         return worker_id
 
@@ -225,7 +226,7 @@ class OrphanRecoveryMixin:
                 session_name = last_worker.rsplit(":", 1)[-1]
                 target = dict(self.state.sessions.get(session_name) or {})
                 target.setdefault("session_name", session_name)
-                target.setdefault("queues", list(self.config.queues))
+                target.setdefault("queues", list(self.config.all_queues()))
                 ghosts[task_id] = first_seen
             else:
                 continue
@@ -409,10 +410,11 @@ class OrphanRecoveryMixin:
         for queue_name in record.get("queues") or ():
             if queue_name != self.config.upgrade_queue:
                 return str(queue_name)
-        for queue_name in self.config.queues:
+        watched = self.config.all_queues()
+        for queue_name in watched:
             if queue_name != self.config.upgrade_queue:
                 return queue_name
-        return self.config.queues[0]
+        return watched[0]
 
     def _restore_org_pip(self: ColabPoolScaler, new_task: str, source_task: Any) -> None:
         """Cross-worker clones inherit the agent's resolved pip dump; restore org_pip."""

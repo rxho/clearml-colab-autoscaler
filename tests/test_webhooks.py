@@ -188,7 +188,7 @@ def test_delivery_failures_never_raise_and_rate_limit_attempts(
 
 def test_configured_webhook_url_is_masked_wherever_it_appears(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
-    config.write_text(f"scaler:\n  queues: [q0]\n  webhook_url: {URL}\n", encoding="utf-8")
+    config.write_text(f"scaler:\n  webhook_url: {URL}\n", encoding="utf-8")
     try:
         loaded = load_config(config, environ={})
         assert loaded.webhook_url == URL  # kept intact for delivery

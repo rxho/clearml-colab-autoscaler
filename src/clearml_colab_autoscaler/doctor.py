@@ -158,10 +158,44 @@ def _check_colab_bin(config: ScalerConfig, timeout: float) -> CheckResult:
 
 
 def _target_queues(config: ScalerConfig) -> list[str]:
-    targets = list(dict.fromkeys(config.queues))
+    targets = config.all_queues()
     if config.enable_gpu_upgrade and config.upgrade_queue:
         targets.append(config.upgrade_queue)
-    return targets
+    return list(dict.fromkeys(targets))
+
+
+def describe_pool(pool: Any) -> str:
+    """One line per pool for the doctor table and the status view."""
+    parts = [f"queues {','.join(pool.queues)}", f"tiers {','.join(pool.tiers)}"]
+    if pool.extra_queues:
+        parts.append(f"extra {','.join(pool.extra_queues)}")
+    if pool.max_workers is not None:
+        parts.append(f"max_workers {pool.max_workers}")
+    timeout = "keep-warm" if pool.idle_timeout_minutes == 0 else pool.idle_timeout_minutes
+    if timeout is not None:
+        parts.append(f"idle {timeout} min")
+    if pool.min_cu_balance is not None:
+        parts.append(f"min {pool.min_cu_balance:g} CU")
+    return "; ".join(parts)
+
+
+def describe_limits(limits: Any) -> str:
+    """Per-account concurrency limits in one short phrase."""
+    parts = []
+    if limits.max_gpu is not None:
+        parts.append(f"max_gpu {limits.max_gpu}")
+    if limits.max_tpu is not None:
+        parts.append(f"max_tpu {limits.max_tpu}")
+    if limits.tier_limits:
+        parts.append(
+            "tiers " + ",".join(f"{tier}={cap}" for tier, cap in sorted(limits.tier_limits.items()))
+        )
+    return ", ".join(parts) or "no concurrency caps"
+
+
+def _check_pools(config: ScalerConfig) -> CheckResult:
+    rendered = [f"{pool.name}: {describe_pool(pool)}" for pool in config.pools]
+    return CheckResult("pools", PASS, " | ".join(rendered))
 
 
 def _queue_names(api_client: Any) -> list[str]:
@@ -255,7 +289,8 @@ def _check_account(config: ScalerConfig, account: Any, timeout: float) -> CheckR
     detail = (
         f"balance {usage.balance:.2f} CU, {usage.usage_rate:.2f} CU/hr, "
         f"{usage.active_assignments} active, {len(sessions)} listed "
-        f"({managed} managed, {len(sessions) - managed} unmanaged)"
+        f"({managed} managed, {len(sessions) - managed} unmanaged); "
+        f"{describe_limits(account)}"
     )
     if usage.balance < max(float(config.min_cu_balance), _LOW_BALANCE_CU):
         return CheckResult(
@@ -274,6 +309,7 @@ def run_doctor(config_path: str, timeout: float = 10.0) -> list[CheckResult]:
     except ConfigError as exc:
         return [CheckResult("config", FAIL, redact(str(exc)), "Fix the YAML and try again.")]
     results = [CheckResult("config", PASS, f"loaded {config_path}")]
+    results.append(_check_pools(config))
     results.append(_check_state_dir(config))
     results.append(_check_colab_bin(config, timeout))
     api_result, api_client = _check_clearml_api(config)
@@ -315,6 +351,18 @@ def collect_status(config: ScalerConfig, timeout: float = 10.0) -> dict[str, Any
     now = datetime.now(timezone.utc).timestamp()
     accounts: list[dict[str, Any]] = []
     sessions: list[dict[str, Any]] = []
+    pools: list[dict[str, Any]] = [
+        {
+            "name": pool.name,
+            "queues": pool.queues,
+            "extra_queues": pool.extra_queues,
+            "tiers": pool.tiers,
+            "max_workers": pool.max_workers,
+            "idle_timeout_minutes": config.effective_idle_timeout_minutes(pool.name),
+            "min_cu_balance": config.effective_min_cu_balance(pool.tiers[0], pool),
+        }
+        for pool in config.pools
+    ]
     for account in config.resolved_accounts():
         row: dict[str, Any] = {
             "name": account.name,
@@ -324,6 +372,7 @@ def collect_status(config: ScalerConfig, timeout: float = 10.0) -> dict[str, Any
             "active_assignments": None,
             "managed_sessions": 0,
             "unmanaged_sessions": 0,
+            "limits": describe_limits(account),
             "error": None,
         }
         try:
@@ -387,6 +436,7 @@ def collect_status(config: ScalerConfig, timeout: float = 10.0) -> dict[str, Any
     except Exception as exc:
         return {
             "accounts": accounts,
+            "pools": pools,
             "sessions": sessions,
             "workers": workers,
             "queues": queues,
@@ -394,6 +444,7 @@ def collect_status(config: ScalerConfig, timeout: float = 10.0) -> dict[str, Any
         }
     return {
         "accounts": accounts,
+        "pools": pools,
         "sessions": sessions,
         "workers": workers,
         "queues": queues,
@@ -442,7 +493,15 @@ def _fmt(value: Any, pattern: str) -> str:
 def render_status(snapshot: dict[str, Any]) -> str:
     sections = [
         _table(
-            ["ACCOUNT", "ENABLED", "BALANCE (CU)", "USAGE (CU/HR)", "ACTIVE", "ERROR"],
+            [
+                "ACCOUNT",
+                "ENABLED",
+                "BALANCE (CU)",
+                "USAGE (CU/HR)",
+                "ACTIVE",
+                "LIMITS",
+                "ERROR",
+            ],
             [
                 [
                     row["name"],
@@ -450,9 +509,26 @@ def render_status(snapshot: dict[str, Any]) -> str:
                     _fmt(row.get("balance"), "{:.2f}"),
                     _fmt(row.get("usage_rate"), "{:.2f}"),
                     _fmt(row.get("active_assignments"), "{}"),
+                    row.get("limits") or "",
                     row.get("error") or "",
                 ]
                 for row in snapshot["accounts"]
+            ],
+        ),
+        "Pools",
+        _table(
+            ["POOL", "QUEUES", "EXTRA", "TIERS", "MAX", "IDLE (MIN)", "MIN CU"],
+            [
+                [
+                    row["name"],
+                    ",".join(row["queues"]),
+                    ",".join(row["extra_queues"]),
+                    ",".join(row["tiers"]),
+                    _fmt(row.get("max_workers"), "{}"),
+                    _fmt(row.get("idle_timeout_minutes"), "{:g}"),
+                    _fmt(row.get("min_cu_balance"), "{:g}"),
+                ]
+                for row in snapshot.get("pools") or []
             ],
         ),
         "Sessions (managed = created by this scaler)",

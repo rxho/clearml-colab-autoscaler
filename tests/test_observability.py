@@ -27,7 +27,7 @@ from clearml_colab_autoscaler.observability import (
     snapshot_from_pool,
 )
 from test_config import _make_config, write_yaml
-from test_scaler import NS, Clock, _queue, _session, make_scaler
+from test_scaler import NS, Clock, _queue, _session, legacy_pools, make_scaler
 
 ROOT = Path(__file__).resolve().parents[1]
 HEALTHCHECK = ROOT / "scripts" / "healthcheck.py"
@@ -302,7 +302,7 @@ def test_spin_up_and_recovery_counters(tmp_path: Path) -> None:
     scaler, _cli, _api = make_scaler(tmp_path, clock, enable_monitor=False)
     scaler.state.sessions["cml-colab-l4-a1"] = {"account": "second", "tier": "L4"}
     scaler.state.recovered_orphans["parent"] = {"new_task_id": "clone-1", "attempt": 2}
-    scaler.config.queue_tier_fallback = {"colab-p0": ["L4", "G4"]}
+    scaler.config.pools = legacy_pools(["colab-p0"], {"colab-p0": ["L4", "G4"]})
     actions = [
         ScalerAction("SPIN_UP", session_name="cml-colab-l4-a1"),
         ScalerAction("SPIN_UP_FAILED", queue="colab-p0"),
@@ -343,7 +343,7 @@ def test_cli_starts_observability_only_in_daemon_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "config.yaml"
-    config.write_text("scaler:\n  queues: [q0]\n", encoding="utf-8")
+    config.write_text("scaler: {}\n", encoding="utf-8")
     port = _free_port()
     monkeypatch.setenv("COLAB_SCALER_METRICS_PORT", str(port))
     monkeypatch.setenv(
@@ -384,7 +384,7 @@ def test_disabled_observability_attaches_nothing(
     monkeypatch.delenv("COLAB_SCALER_METRICS_PORT", raising=False)
     monkeypatch.delenv("COLAB_SCALER_WEBHOOK_URL", raising=False)
     config = tmp_path / "config.yaml"
-    config.write_text("scaler:\n  queues: [q0]\n", encoding="utf-8")
+    config.write_text("scaler: {}\n", encoding="utf-8")
     scaler = MagicMock()
     monkeypatch.setattr(cli, "build_scaler", lambda cfg, **kwargs: scaler)
     monkeypatch.setattr(cli, "run", lambda fake, **kwargs: 0)
@@ -397,7 +397,7 @@ def test_cli_reports_a_port_that_cannot_be_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "config.yaml"
-    config.write_text("scaler:\n  queues: [q0]\n", encoding="utf-8")
+    config.write_text("scaler: {}\n", encoding="utf-8")
     with socket.socket() as blocker:
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         blocker.bind(("127.0.0.1", 0))
@@ -437,7 +437,7 @@ def test_metrics_server_binds_loopback_unless_told_otherwise(tmp_path: Path) -> 
     )
     assert exposed.metrics_bind == "0.0.0.0"
     overridden = load_config(
-        write_yaml(tmp_path, "scaler:\n  queues: [q0]\n"),
+        write_yaml(tmp_path, "scaler: {}\n"),
         environ={"COLAB_SCALER_METRICS_BIND": "0.0.0.0"},
     )
     assert overridden.metrics_bind == "0.0.0.0"

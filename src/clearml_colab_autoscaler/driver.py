@@ -4,8 +4,8 @@ Safety invariants enforced here:
 
 * Session names are colon-free so they fit ClearML's ``WorkerId`` regex.
 * ``colab new`` is never wrapped in a short timeout, and assign retries are 0.
-* Account-wide L4 usage, including unmanaged sibling sessions, is counted
-  before an L4 allocation is attempted.
+* Per-tier, per-GPU, and per-TPU caps count every active session on the
+  account, including unmanaged ones, before an allocation is attempted.
 * ``spin_down_worker`` refuses any id that does not start with ``session_prefix``.
 * A bootstrap failure immediately stops the VM it just allocated.
 * Colab VMs receive worker-facing public ClearML URLs, not the scaler's LAN hosts.
@@ -21,6 +21,7 @@ import secrets
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -77,10 +78,6 @@ def _is_allocation_failure(exc: BaseException) -> bool:
     return any(marker in text for marker in _ALLOCATION_MARKERS)
 
 
-def _count_l4(sessions: list[ColabSession]) -> int:
-    return sum(1 for session in sessions if session.hardware.strip().upper() == "L4")
-
-
 def _count_tpu(sessions: list[ColabSession]) -> int:
     return sum(1 for session in sessions if session.is_tpu)
 
@@ -89,12 +86,12 @@ def _count_tpu(sessions: list[ColabSession]) -> int:
 class _AccountSlot:
     name: str
     cli: ColabCLI
-    max_l4: int
-    max_tpu: int
+    # Per-tier caps already merged with the global `colab.tier_limits`.
+    tier_limits: dict[str, int]
+    # None means no cap on this account's GPU or TPU sessions.
+    max_gpu: int | None
+    max_tpu: int | None
     priority: int
-
-
-_DRIVER_HIGH_COST_TIERS = frozenset({"G4", "A100", "H100"})
 
 
 @attr.s
@@ -110,20 +107,18 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
     workers_prefix = attr.ib(default="cml-colab")
     resource_name = attr.ib(default="gpu")
     tpu_resource_name = attr.ib(default="tpu")
-    tier_fallback = attr.ib(factory=lambda: ["L4", "G4", "T4"])
-    # Keys are tier names; values are queue names.
-    tier_queues = attr.ib(factory=dict, type=dict[str, list[str]])
+    tier_limits = attr.ib(factory=dict, type=dict[str, int])
     high_mem_tiers = attr.ib(factory=list, type=list[str])
-    max_account_l4 = attr.ib(default=2)
+    max_account_gpu = attr.ib(default=None)
     max_account_tpu = attr.ib(default=1)
+    min_cu_balance = attr.ib(default=0.0)
+    tier_min_cu_balance = attr.ib(factory=dict, type=dict[str, float])
     create_request_timeout_seconds = attr.ib(default=DEFAULT_CREATE_REQUEST_TIMEOUT)
     orphan_cleanup_delay_seconds = attr.ib(default=60.0)
     clock = attr.ib(default=None)
     accounts = attr.ib(factory=list, type=list[Any])
     account_selection_policy = attr.ib(default="highest_balance")
     account_tier_cooldown_seconds = attr.ib(default=120.0)
-    queue_tier_fallback = attr.ib(factory=dict, type=dict[str, str])
-    queues = attr.ib(factory=lambda: ["colab-p0", "colab-p1", "colab-p2"])
     cli = attr.ib(default=None)
     keepalive_manager = attr.ib(default=None)
     bootstrap_exec_timeout = attr.ib(default=300.0)
@@ -198,11 +193,12 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
                         credentials_file=account.credentials_file or None,
                         config_path=account.config_path or None,
                     ),
-                    max_l4=int(
-                        account.max_l4 if account.max_l4 is not None else self.max_account_l4
+                    tier_limits=dict(getattr(account, "tier_limits", {}) or {}),
+                    max_gpu=(
+                        self.max_account_gpu if account.max_gpu is None else int(account.max_gpu)
                     ),
-                    max_tpu=int(
-                        account.max_tpu if account.max_tpu is not None else self.max_account_tpu
+                    max_tpu=(
+                        self.max_account_tpu if account.max_tpu is None else int(account.max_tpu)
                     ),
                     priority=int(account.priority),
                 )
@@ -218,7 +214,12 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
                 )
             self._accounts = {
                 "default": _AccountSlot(
-                    "default", self.cli, int(self.max_account_l4), int(self.max_account_tpu), 0
+                    "default",
+                    self.cli,
+                    {str(key).upper(): value for key, value in self.tier_limits.items()},
+                    self.max_account_gpu,
+                    self.max_account_tpu,
+                    0,
                 )
             }
         if self.keepalive_manager is None:
@@ -400,10 +401,19 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
         multi = self.is_multi_account
         account_balances: dict[str, float] = dict(resource.get("account_balances") or {})
         min_cu_balance = float(resource.get("min_cu_balance") or 0.0)
-        high_tier_min_cu_balance = float(resource.get("high_tier_min_cu_balance") or 0.0)
+        # The scaler merges pool and global floors into this per-tier map.
+        tier_floors = {
+            str(key).upper(): float(value)
+            for key, value in dict(resource.get("tier_min_cu_balance") or {}).items()
+        }
+        resource_limits = {
+            str(key).upper(): int(value)
+            for key, value in dict(resource.get("tier_limits") or {}).items()
+        }
         policy = str(resource.get("account_selection_policy") or self.account_selection_policy)
         before_endpoints: dict[str, set[str]] = {}
-        active_l4: dict[str, int] = {}
+        active_by_tier: dict[str, Counter[str]] = {}
+        active_gpu: dict[str, int] = {}
         active_tpu: dict[str, int] = {}
         active_managed: dict[str, int] = {}
         existing: set[str] = set()
@@ -424,8 +434,12 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             before_endpoints[slot.name] = {
                 session.endpoint_id for session in sessions if session.endpoint_id
             }
-            active_l4[slot.name] = _count_l4(sessions)
+            active_by_tier[slot.name] = Counter(
+                session.hardware.strip().upper() for session in sessions
+            )
             active_tpu[slot.name] = _count_tpu(sessions)
+            # Every active GPU session counts, managed or not.
+            active_gpu[slot.name] = len(sessions) - active_tpu[slot.name]
             active_managed[slot.name] = sum(
                 1 for session in sessions if session.name.startswith(self.session_prefix)
             )
@@ -459,43 +473,49 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             for slot in ordered:
                 balance = account_balances.get(slot.name)
                 if balance is not None:
-                    if min_cu_balance > 0 and balance < min_cu_balance:
+                    floor = max(min_cu_balance, tier_floors.get(want_tier, 0.0))
+                    if floor > 0 and balance < floor:
                         self.logger.info(
-                            "skipping %s on account %s: balance %.2f CU < min_cu_balance %.2f",
+                            "skipping %s on account %s: balance %.2f CU < floor %.2f",
                             tier,
                             slot.name,
                             balance,
-                            min_cu_balance,
+                            floor,
                         )
                         continue
-                    if (
-                        high_tier_min_cu_balance > 0
-                        and want_tier in _DRIVER_HIGH_COST_TIERS
-                        and balance < high_tier_min_cu_balance
-                    ):
-                        self.logger.info(
-                            "skipping %s on account %s: balance %.2f CU < "
-                            "high_tier_min_cu_balance %.2f",
-                            tier,
-                            slot.name,
-                            balance,
-                            high_tier_min_cu_balance,
-                        )
-                        continue
-                cap = slot.max_l4
+                # A standalone driver passes its limits in the resource; a
+                # multi-account pool carries them per slot.
+                limits = {**resource_limits, **slot.tier_limits}
+                gpu_cap = slot.max_gpu
                 tpu_cap = slot.max_tpu
                 if not multi:
-                    cap = int(resource.get("max_account_l4", cap))
-                    tpu_cap = int(resource.get("max_account_tpu", tpu_cap))
-                if want_tier == "L4" and active_l4[slot.name] >= cap:
+                    gpu_cap = resource.get("max_account_gpu", gpu_cap)
+                    tpu_cap = resource.get("max_account_tpu", tpu_cap)
+                tier_cap = limits.get(want_tier)
+                if tier_cap is not None and active_by_tier[slot.name][want_tier] >= tier_cap:
                     self.logger.info(
-                        "skipping L4%s: active L4 sessions %s >= max_account_l4 %s",
+                        "skipping %s%s: active %s sessions %s >= tier limit %s",
+                        tier,
                         f" on account {slot.name}" if multi else "",
-                        active_l4[slot.name],
-                        cap,
+                        want_tier,
+                        active_by_tier[slot.name][want_tier],
+                        tier_cap,
                     )
                     continue
-                if is_tpu_tier(tier) and active_tpu[slot.name] >= tpu_cap:
+                if (
+                    not is_tpu_tier(tier)
+                    and gpu_cap is not None
+                    and active_gpu[slot.name] >= gpu_cap
+                ):
+                    self.logger.info(
+                        "skipping %s%s: active GPU sessions %s >= max_account_gpu %s",
+                        tier,
+                        f" on account {slot.name}" if multi else "",
+                        active_gpu[slot.name],
+                        gpu_cap,
+                    )
+                    continue
+                if is_tpu_tier(tier) and tpu_cap is not None and active_tpu[slot.name] >= tpu_cap:
                     self.logger.info(
                         "skipping %s%s: active TPU sessions %s >= max_account_tpu %s",
                         tier,
@@ -601,6 +621,7 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
                     "queues": list(queues),
                     "task_id": task_id or "",
                     "account": slot.name,
+                    "pool": (resource or {}).get("pool_name"),
                 }
                 with self._meta_lock:
                     self.last_metadata = dict(meta)
@@ -665,10 +686,10 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
     def resolve_tiers(self, resource: dict | None) -> list[str]:
         resource = resource or {}
         if resource.get("tier_fallback"):
-            return [str(tier) for tier in resource["tier_fallback"]]
+            return [str(tier).upper() for tier in resource["tier_fallback"]]
         if resource.get("gpu_tier"):
-            return [str(resource["gpu_tier"])]
-        return [str(tier) for tier in self.tier_fallback]
+            return [str(resource["gpu_tier"]).upper()]
+        return []
 
     def session_metadata(self, session_name: str) -> dict[str, Any]:
         with self._meta_lock:
@@ -686,48 +707,27 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
         tier: str,
         queue_name: str,
     ) -> list[str]:
-        """Choose daemon queues only after the assigned tier is known."""
+        """Choose daemon queues only after the assigned tier is known.
+
+        The caller builds ``resource["tier_queues"]`` as tier -> queues from the
+        pool layout, so a worker never receives a queue of the other
+        accelerator family. Without an entry for this tier, the resource's
+        plain queue list is used.
+        """
         resource = resource or {}
         mapping = resource.get("tier_queues")
-        if mapping is None:
-            mapping = self.tier_queues or {}
         normalized = {
-            str(key).upper(): [str(item) for item in value] for key, value in mapping.items()
+            str(key).upper(): [str(item) for item in value]
+            for key, value in dict(mapping or {}).items()
         }
         selected = normalized.get(str(tier).upper())
         if selected:
             return selected
-        queues = self.resolve_queues(resource, queue_name)
-        qtf = resource.get("queue_tier_fallback") or self.queue_tier_fallback or {}
-        if not qtf:
-            return queues
-        tpu_tier = is_tpu_tier(tier)
-
-        def same_family(queue: str) -> bool:
-            # Never infer another queue's family from resource["tier_fallback"]:
-            # that list describes the tier currently being provisioned (e.g.
-            # ["V5E1"]), so falling back to it would let a GPU queue pass the
-            # family check on a TPU worker. The global default is the only safe
-            # fallback for queues the user did not declare explicitly.
-            tiers = qtf.get(queue) or self.tier_fallback
-            if not tiers:
-                return True
-            return any(is_tpu_tier(t) for t in tiers) == tpu_tier
-
-        filtered = [queue for queue in queues if same_family(queue)]
-        if queue_name and queue_name not in filtered and same_family(queue_name):
-            filtered.append(queue_name)
-        if not filtered:
-            # Nothing matched the family; keep just the requested queue rather
-            # than leaking the other accelerator's queues onto this worker.
-            return [queue_name] if queue_name else queues
-        return filtered
+        return self.resolve_queues(resource, queue_name)
 
     def resolve_queues(self, resource: dict | None, queue_name: str) -> list[str]:
         resource = resource or {}
-        if resource.get("queues"):
-            return [str(queue) for queue in resource["queues"]]
-        queues = [str(queue) for queue in self.queues]
+        queues = [str(queue) for queue in resource.get("queues") or []]
         if queue_name and queue_name not in queues:
             queues.append(queue_name)
         return queues
@@ -946,11 +946,11 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             session_prefix=config.session_prefix,
             workers_prefix=config.workers_prefix,
             resource_name=config.resource_name,
-            tier_fallback=list(config.tier_fallback),
-            tier_queues=dict(config.tier_queues),
+            tier_limits=dict(config.tier_limits),
             high_mem_tiers=list(config.high_mem_tiers),
-            max_account_l4=config.max_account_l4,
-            queues=list(config.queues),
+            max_account_gpu=config.max_account_gpu,
+            min_cu_balance=float(config.min_cu_balance),
+            tier_min_cu_balance=dict(config.tier_min_cu_balance),
             bootstrap_exec_timeout=config.bootstrap_exec_timeout_seconds,
             bootstrap_os_timeout=config.bootstrap_os_timeout_seconds,
             keepalive_tick_seconds=config.keepalive_tick_seconds,
@@ -958,7 +958,7 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             keepalive_exec_timeout_seconds=config.keepalive_exec_timeout_seconds,
             keepalive_os_timeout_seconds=config.keepalive_os_timeout_seconds,
             tpu_resource_name=str(getattr(config, "tpu_resource_name", "tpu")),
-            max_account_tpu=int(getattr(config, "max_account_tpu", 1)),
+            max_account_tpu=config.max_account_tpu,
             create_request_timeout_seconds=float(
                 getattr(config, "create_request_timeout_seconds", 300.0)
             ),
@@ -969,7 +969,6 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             account_selection_policy=str(
                 getattr(config, "account_selection_policy", "highest_balance")
             ),
-            queue_tier_fallback=dict(getattr(config, "queue_tier_fallback", {}) or {}),
             enable_data_prefetch=bool(getattr(config, "enable_data_prefetch", False)),
             data_cache_root=str(getattr(config, "data_cache_root", "/content/clearml_data_cache")),
             data_mount_root=str(getattr(config, "data_mount_root", "/data")),
@@ -1035,14 +1034,14 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
             "workers_prefix",
             "resource_name",
             "tpu_resource_name",
-            "tier_fallback",
+            "tier_limits",
             "high_mem_tiers",
-            "max_account_l4",
+            "max_account_gpu",
             "max_account_tpu",
+            "min_cu_balance",
+            "tier_min_cu_balance",
             "create_request_timeout_seconds",
             "orphan_cleanup_delay_seconds",
-            "queue_tier_fallback",
-            "queues",
         ):
             if key in config and config[key] is not None:
                 opts[key] = config[key]
