@@ -461,7 +461,6 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
                 continue
             record = self.state.sessions.setdefault(name, {})
             if not record.get("pool"):
-                # Adopted without state: the pool owns a listened queue.
                 pool = self._pool_name_for(
                     list(self._listened_queues(worker)), record.get("tier", "")
                 )
@@ -633,7 +632,6 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
             pool = self.config.pool_by_name(lane)
             cap = pool.max_workers if pool is not None else None
             if cap is not None and pool_busy[lane] >= cap:
-                # This pool is full; other pools may still have room.
                 actions.append(
                     ScalerAction(
                         "POOL_FULL",
@@ -698,7 +696,6 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         return known
 
     def _session_pool(self, session_name: str) -> str | None:
-        """The pool a session belongs to, from the state kept at spin-up."""
         for source in (self.state.sessions, self.state.booting):
             record = source.get(session_name)
             if record and record.get("pool"):
@@ -706,11 +703,15 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         return None
 
     def _pool_name_for(self, queues: list[str], tier: str) -> str | None:
-        """Name the pool a new worker of ``tier`` listening to ``queues`` serves.
+        """Name the pool a worker of ``tier`` listening to ``queues`` serves.
 
-        An upgrade target listens to every pool that has its tier; it belongs
-        to that pool only when exactly one owns the tier.
+        A worker's first non-upgrade queue is its own pool's. An upgrade
+        target starts at the upgrade queue and belongs to a pool only when
+        exactly one offers the tier.
         """
+        head = next((q for q in queues if q != self.config.upgrade_queue), "")
+        if owner := self.config.pool_for_queue(head):
+            return owner.name
         owners = [pool.name for pool in self.config.pools if any(q in pool.queues for q in queues)]
         if len(owners) == 1:
             return owners[0]
@@ -992,7 +993,6 @@ class ColabPoolScaler(OrphanRecoveryMixin, UpgradeMixin, AsyncSpinUpMixin, Usage
         self.state.booting[session_name]["account"] = account
 
     def _queue_lane(self, queue_name: str) -> str:
-        """The backoff lane of a queue is the name of the pool that owns it."""
         pool = self.config.pool_for_queue(queue_name)
         return pool.name if pool is not None else queue_name
 

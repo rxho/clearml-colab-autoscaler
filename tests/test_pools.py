@@ -352,3 +352,39 @@ def test_warm_pool_survives_the_global_timeout_after_restart(tmp_path: Path) -> 
     scaler.tick()
     cli.stop_session.assert_not_called()
     assert scaler.state.sessions[name]["pool"] == "warm"
+
+
+def test_shared_tier_worker_is_adopted_by_the_pool_of_its_first_queue(tmp_path: Path) -> None:
+    # Two pools offer L4. A worker of pool a also drains q-b, so neither the
+    # queue owners nor the tier names a single pool; its first queue does.
+    clock = Clock()
+    name = "cml-colab-l4-share01"
+    pools = [
+        PoolConfig("a", ["q-a"], ["L4"], extra_queues=["q-b"]),
+        PoolConfig("b", ["q-b"], ["L4", "T4"]),
+    ]
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        sessions=[_session(name)],
+        workers=[
+            _worker(
+                clock, worker_id=f"cml-colab:gpu:L4:{name}", queues=[NS(name="q-a"), NS(name="q-b")]
+            )
+        ],
+        queues=[_queue("q-a"), _queue("q-b")],
+        pools=pools,
+        upgrade_queue="upgrade-q",
+        enable_monitor=False,
+    )
+    assert scaler._pool_name_for(["q-b", "q-a"], "L4") == "b"
+    # The upgrade queue is skipped; a single L4 owner still wins for upgrades.
+    scaler.config.enable_gpu_upgrade = True
+    assert scaler._pool_name_for(["upgrade-q", "q-a", "q-b"], "L4") == "a"
+    pools[1].tiers = ["T4"]
+    assert scaler._pool_name_for(["upgrade-q", "q-a"], "L4") == "a"
+    # Without queues only a single tier owner can name the pool.
+    pools[1].tiers = ["L4", "T4"]
+    assert scaler._pool_name_for([], "L4") is None
+    scaler.tick()
+    assert scaler.state.sessions[name]["pool"] == "a"
