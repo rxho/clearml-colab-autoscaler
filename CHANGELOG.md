@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+### Removed
+
+- **Breaking:** `scaler.queues`, `scaler.queue_tier_fallback`, `scaler.tier_queues`,
+  `scaler.tier_idle_timeout_minutes`, and `scaler.high_tier_min_cu_balance`.
+  Queues, their tiers, and their idle policy now live in `pools:` entries.
+- **Breaking:** `colab.tier_fallback`, `colab.max_account_l4`, and
+  `colab.accounts[].max_l4`. Use `pools[].tiers`, `colab.tier_limits`, and
+  `colab.accounts[].tier_limits` instead.
+- The hardcoded list of expensive tiers and the L4-specific cap counter. No
+  tier is special any more; every cap and floor is configured per tier.
+
+### Added
+
+- **Breaking:** `pools:`, a top-level list of `PoolConfig` entries. A pool binds
+  the queues it owns to the Colab tiers they may request, with optional
+  `extra_queues` it also drains, a per-pool `max_workers`, an
+  `idle_timeout_minutes` (`0` keeps the pool warm), and a `min_cu_balance`.
+  Pools are served in declaration order; a queue belongs to exactly one pool,
+  and a pool uses a single accelerator family. Without a `pools:` block one
+  `default` pool watches the `default` queue with `L4` and `T4`.
+  `COLAB_SCALER_POOLS` accepts the list as JSON.
+- `colab.tier_limits` and `colab.accounts[].tier_limits`: a per-tier cap per
+  account, counted over every active session of that tier, managed or not.
+- `colab.max_account_gpu` and `colab.accounts[].max_gpu`: a cap on all GPU
+  sessions of an account, any tier. `None` means no cap.
+- `scaler.tier_min_cu_balance`: a compute-unit floor per tier. For each tier
+  the strictest of the global, pool, and tier floors applies.
+- `POOL_FULL`: the tick action when a pool has reached its `max_workers`; the
+  other pools still get their workers in the same tick.
+- `doctor` and `status` show every pool and each account's limits.
+- The session's pool is recorded in `state.json`, so a restart keeps per-pool
+  idle policy and caps for sessions that were already running.
+
+### Changed
+
+- `scaler.high_priority_queues` and `scaler.preemptible_queues` default to
+  `[]`. Preemption still needs `enable_preemption` and the task tag; name the
+  queues explicitly.
+- Backoff, in-flight tracking, and the Prometheus spin-up series use the pool
+  name as the lane, so one pool's failed allocation never delays another.
+- An upgraded worker listens to `upgrade_queue` first and then to every queue
+  of the pools that offer the target tier.
+
 ## [0.9.2] - 2026-12-24
 
 ### Fixed
@@ -252,6 +297,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   autoscaler with keepalive, idle scale-down, and redaction of secrets.
 
 [Unreleased]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.2...HEAD
+[0.10.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/rxho/clearml-colab-autoscaler/compare/v0.8.0...v0.9.0
