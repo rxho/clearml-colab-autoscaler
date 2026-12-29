@@ -8,15 +8,18 @@
 from clearml_colab_autoscaler import declare_datasets, ensure_datasets
 
 # Task setup: validate and publish the spec on the task.
-declare_datasets(task, {
-    "corpus": {
-        "url": "https://storage.example.com/datasets/corpus.tar.gz",
-        "sha256": "<digest>",       # optional; refreshed presigned URLs are fine
-        "size_gb": 6.5,             # optional early disk-guard estimate
-        "strip_components": 1,      # optional, tar/zip only
-        "mount_path": "/data/corpus",  # optional, default /data/<key>
+declare_datasets(
+    task,
+    {
+        "corpus": {
+            "url": "https://storage.example.com/datasets/corpus.tar.gz",
+            "sha256": "<digest>",  # optional; refreshed presigned URLs are fine
+            "size_gb": 6.5,  # optional early disk-guard estimate
+            "strip_components": 1,  # optional, tar/zip only
+            "mount_path": "/data/corpus",  # optional, default /data/<key>
+        },
     },
-})
+)
 
 # Training runtime: hydrate and get {key: mount_path}.
 mounts = ensure_datasets(task)

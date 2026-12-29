@@ -5,19 +5,21 @@ Colab TPU v5e and v6e runtimes are the tiers `V5E1` and `V6E1`. TPU tiers have t
 ## Queues
 
 ```yaml
-scaler:
-  queues: [gpu-high-p0, gpu-low-p1, tpu-p0, tpu-p1]
-  queue_tier_fallback:
-    gpu-high-p0: [G4, A100, H100]
-    gpu-low-p1: [T4]
-    tpu-p0: [V5E1]
-    tpu-p1: [V5E1]        # or [V6E1]
-  tier_queues:
-    V5E1: [tpu-p0, tpu-p1]
-    V6E1: [tpu-p0, tpu-p1]
+pools:
+  - name: gpu-high
+    queues: [gpu-high-p0, gpu-high-p1]
+    tiers: [G4, A100, H100]
+  - name: gpu-low
+    queues: [gpu-low-p0, gpu-low-p1]
+    tiers: [L4, T4]
+  - name: tpu
+    queues: [tpu-p0, tpu-p1]
+    tiers: [V5E1]          # or [V6E1]
+colab:
+  max_account_tpu: 1
 ```
 
-`validate()` refuses a config that mixes a GPU tier and a TPU tier in one queue, that lets a TPU tier watch a GPU queue, or that mixes families in an upgrade path.
+A TPU pool is just a pool whose tiers are TPU tiers. `validate()` refuses a pool that mixes a GPU tier and a TPU tier, an `extra_queues` entry that points at a pool of the other family, or an upgrade path across families. A worker's queue list is built from its pool, so a TPU runtime never listens to a GPU queue.
 
 ## How a TPU runtime is provisioned
 
@@ -39,9 +41,9 @@ Colab's TPU v5e image ships PyTorch's native `TorchTPU` backend (the `PrivateUse
 ```python
 import torch
 
-torch.accelerator.is_available()                              # True on a TPU runtime
-torch.accelerator.current_accelerator().type == "tpu"        # the check to gate on
-torch.accelerator.synchronize()                               # instead of torch.tpu.synchronize()
+torch.accelerator.is_available()  # True on a TPU runtime
+torch.accelerator.current_accelerator().type == "tpu"  # the check to gate on
+torch.accelerator.synchronize()  # instead of torch.tpu.synchronize()
 ```
 
 Do not use `torch.tpu.is_available()` or `torch.tpu.synchronize()`: the native backend registers under `torch.accelerator`, and those entry points do not exist on every build.

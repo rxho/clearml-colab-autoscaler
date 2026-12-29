@@ -67,6 +67,7 @@ OAuth 客户端配置从 `google-colab-cli` 的安装中读取。本仓库不内
 | 检查项 | 覆盖范围 |
 | --- | --- |
 | `config` | YAML 能解析并通过校验 |
+| `pools` | 每个 pool 的队列、档位和上限 |
 | `state_dir` | 目录可写 |
 | `colab_bin` | `colab` 可执行文件能正常运行 |
 | `clearml_api`, `clearml_queues` | API 可达，且每个受监控队列都存在 |
@@ -77,7 +78,7 @@ OAuth 客户端配置从 `google-colab-cli` 的安装中读取。本仓库不内
 
 ### `status`
 
-只读视图，展示账号、会话、worker 和积压任务。
+只读视图，展示 pool、各账号及其上限、会话、worker 和积压任务。
 
 | 选项 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -85,7 +86,7 @@ OAuth 客户端配置从 `google-colab-cli` 的安装中读取。本仓库不内
 | `--json` | 关闭 | 以 JSON 形式输出快照 |
 | `--timeout <seconds>` | 10 | 每次网络调用的超时时间 |
 
-分区：**账号**（余额、会话）、**会话**（托管与非托管、档位、状态、队列）、**Worker**（id、托管或外部、档位、`BUSY` / `IDLE` / `OFFLINE`）、**积压**。
+分区：**pool**（队列、档位、上限）、**账号**（余额、上限、会话）、**会话**（托管与非托管、档位、状态、队列）、**Worker**（id、托管或外部、档位、`BUSY` / `IDLE` / `OFFLINE`）、**积压**。
 
 ## `clearml-colab-prefetch`
 

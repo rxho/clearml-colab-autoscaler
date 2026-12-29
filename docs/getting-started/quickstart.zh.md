@@ -97,6 +97,17 @@ cp config.example.yaml ./config/config.yaml
 
 填入 `access_key` / `secret_key`（或导出 `CLEARML_API_ACCESS_KEY` / `CLEARML_API_SECRET_KEY`）以及三个 `worker_*` 主机。不要把这个文件提交到 git。所有字段见[配置参考](../reference/configuration.md)；每个字段都可以用 `COLAB_SCALER_<FIELD>` 环境变量覆盖。
 
+`pools:` 决定哪些队列可以用哪些 Colab 档位。示例文件有四个 pool：三个 GPU，一个 TPU。只有一个队列时，一个 pool 就是全部配置：
+
+```yaml
+pools:
+  - name: main            # 一个队列；优先 L4，Colab 给不出 L4 时退到 T4
+    queues: [main]
+    tiers: [L4, T4]
+```
+
+pool 按列出顺序服务，每个队列只属于一个 pool，一个 pool 要么只用 GPU 档位，要么只用 TPU 档位。按需删减示例中的 pool 即可；`init-queues` 会创建它们列出的队列。
+
 ## 4. 创建队列并检查各项配置
 
 ```bash
@@ -104,7 +115,7 @@ clearml-colab-autoscaler init-queues --config ./config/config.yaml
 clearml-colab-autoscaler doctor --config ./config/config.yaml
 ```
 
-`doctor` 会检查配置、`state_dir`、`colab` 可执行文件、ClearML API、受监控的队列、Worker 公网访问地址和每个账号，输出一张 PASS / WARN / FAIL 表格。只要有任何 FAIL，它就以非零状态退出。`--json` 输出机器可读的结果。
+`doctor` 会检查配置、`state_dir`、`colab` 可执行文件、ClearML API、pool、受监控的队列、Worker 公网访问地址和每个账号，输出一张 PASS / WARN / FAIL 表格。只要有任何 FAIL，它就以非零状态退出。`--json` 输出机器可读的结果。
 
 ## 5. 运行 sidecar
 

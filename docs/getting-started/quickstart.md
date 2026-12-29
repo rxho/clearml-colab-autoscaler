@@ -97,6 +97,17 @@ cp config.example.yaml ./config/config.yaml
 
 Fill in `access_key` / `secret_key` (or export `CLEARML_API_ACCESS_KEY` / `CLEARML_API_SECRET_KEY`) and the three `worker_*` hosts. Keep the file outside git. Every field is listed in the [Configuration reference](../reference/configuration.md); every field also has a `COLAB_SCALER_<FIELD>` environment override.
 
+The `pools:` block decides which queues get which Colab tiers. The example file has four pools, three GPU and one TPU. For one queue a single pool is the whole file:
+
+```yaml
+pools:
+  - name: main            # one queue; L4 first, T4 when Colab offers no L4
+    queues: [main]
+    tiers: [L4, T4]
+```
+
+Pools are served in the order they are listed, every queue belongs to exactly one pool, and a pool uses either GPU or TPU tiers, never both. Trim the example to the pools you need; `init-queues` creates the queues they name.
+
 ## 4. Create the queues and check everything
 
 ```bash
@@ -104,7 +115,7 @@ clearml-colab-autoscaler init-queues --config ./config/config.yaml
 clearml-colab-autoscaler doctor --config ./config/config.yaml
 ```
 
-`doctor` prints a PASS / WARN / FAIL table for the config, `state_dir`, the `colab` binary, the ClearML API, the watched queues, the worker URLs, and every account. It exits non-zero on any FAIL. `--json` prints machine-readable output.
+`doctor` prints a PASS / WARN / FAIL table for the config, `state_dir`, the `colab` binary, the ClearML API, the pools, the watched queues, the worker URLs, and every account. It exits non-zero on any FAIL. `--json` prints machine-readable output.
 
 ## 5. Run the sidecar
 

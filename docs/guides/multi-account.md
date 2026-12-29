@@ -7,18 +7,23 @@ One scaler reconciles every configured Google account, so there are no double sp
 ```yaml
 colab:
   accounts:
+  tier_limits: {L4: 2}        # every account, unless it overrides this
+  max_account_tpu: 1
+  accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
-      max_l4: 2
+      tier_limits: {L4: 3, A100: 1}
+      max_gpu: 6              # any GPU tier on this account, managed or not
       max_tpu: 1
       priority: 0
     - name: secondary
       credentials_file: /etc/colab/secondary.json
-      max_l4: 1
+      tier_limits: {L4: 1}
       priority: 1
 scaler:
   account_selection_policy: highest_balance
   min_cu_balance: 20
+  tier_min_cu_balance: {G4: 100, A100: 100, H100: 150}
 ```
 
 - `name` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`.
@@ -63,16 +68,18 @@ Create, bootstrap, keepalive, stop, and orphan cleanup are always routed to the 
 ## Cost fuses
 
 - `min_cu_balance > 0`: an account below the floor is skipped for new allocations. When every account is below it, no runtime is created and the tick logs `SKIP_LOW_BALANCE`. `0` disables the fuse.
-- `high_tier_min_cu_balance > 0`: filters only `G4`, `A100`, and `H100` from that allocation's tier list, so `L4` and `T4` keep serving.
+- `tier_min_cu_balance`: a floor per tier. A tier is dropped from the allocation's tier list when no account can pay for it; the cheaper tiers keep serving. Keys are upper-cased.
+- `pools[].min_cu_balance`: a floor for one pool only. For each tier the strictest of the three applies: the global floor, the pool's, and the tier's.
 
 ## Per-account caps
 
 | Setting | Scope |
 | --- | --- |
-| `max_l4` on an account, else `colab.max_account_l4` (default 2) | Every active L4 session on the account, including unmanaged ones such as `manual-*` |
+| `tier_limits` on an account, merged over `colab.tier_limits` (default none) | Every active session of that tier on the account, including unmanaged ones such as `manual-*` |
+| `max_gpu` on an account, else `colab.max_account_gpu` (default none) | Every active GPU session on the account, any tier |
 | `max_tpu` on an account, else `colab.max_account_tpu` (default 1) | Every active TPU session on the account |
 
-`max_l4` and `max_tpu` are per-account safety caps that you control. The concurrency an account gets depends on its Colab subscription tier and live capacity; in practice GPU and TPU quotas are independent, so a GPU runtime and a TPU runtime can run at the same time.
+Each cap counts every session the CLI lists for the account, not only the ones the scaler created. When an account is at its cap the tier is tried on the next account in policy order, then the next tier; the pool is never blocked by one full account. The concurrency an account gets in practice depends on its Colab subscription tier and live capacity; GPU and TPU quotas are independent, so a GPU runtime and a TPU runtime can run at the same time.
 
 ## Failover
 

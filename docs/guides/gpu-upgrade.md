@@ -18,7 +18,7 @@ The parent task keeps its plots, models, and artifacts. The clone links back to 
 ```python
 from clearml_colab_autoscaler import MigrationHelper
 
-with MigrationHelper(task) as migration:            # registers the abort callback
+with MigrationHelper(task) as migration:  # registers the abort callback
     checkpoint, generation = migration.load_parent_checkpoint()
     ...
     migration.upload_checkpoint("ckpt/latest.pt")  # sets the artifact on the task
@@ -53,18 +53,22 @@ Periodic mid-training uploads do **not** release the callback; only an upload af
 ## Configuration
 
 ```yaml
+pools:
+  - name: gpu-mid
+    queues: [gpu-mid-p0]
+    tiers: [L4]
+  - name: gpu-low
+    queues: [gpu-low-p0]
+    tiers: [T4]
 scaler:
   enable_gpu_upgrade: true
   upgrade_queue: gpu-upgrade
   upgrade_tag: migratable
   upgrade_from_tiers: [T4]
   upgrade_to_tiers: [L4]
-  tier_queues:
-    L4: [gpu-upgrade, gpu-mid-p0]
-    T4: [gpu-low-p0]
 ```
 
-`upgrade_queue` must be a queue that only the target tiers listen to.
+The upgraded worker listens to `upgrade_queue` first, then to every queue of the pools that offer the target tier, so the clone is picked up ahead of anything else. `upgrade_queue` needs no pool of its own; with the upgrade enabled, `init-queues` creates it.
 
 ## Example
 

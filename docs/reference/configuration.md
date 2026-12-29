@@ -1,7 +1,7 @@
 # Configuration reference
 
-Every key under `clearml:`, `colab:`, `scaler:`, `data_cache:`, `keepalive:`, and
-`bootstrap:`. Unknown keys are rejected. This page is generated from
+Every key under `clearml:`, `colab:`, `pools:`, `scaler:`, `data_cache:`, `keepalive:`,
+and `bootstrap:`. Unknown keys are rejected. This page is generated from
 `src/clearml_colab_autoscaler/config.py` by `scripts/gen_config_docs.py`, and a unit
 test fails when the two disagree.
 
@@ -9,7 +9,8 @@ test fails when the two disagree.
 
 Every field can be set with `COLAB_SCALER_<FIELD>` in upper case, for example
 `COLAB_SCALER_MIN_CU_BALANCE=20`. Lists and mappings take JSON (`COLAB_SCALER_ACCOUNTS`,
-`COLAB_SCALER_QUEUE_TIER_FALLBACK`); plain lists also accept a comma-separated string.
+`COLAB_SCALER_POOLS`, `COLAB_SCALER_TIER_MIN_CU_BALANCE`); plain lists also accept a
+comma-separated string.
 An environment value always wins over the YAML file.
 
 `colab.accounts` entries also read from JSON: `[{'name': 'primary', 'credentials_file': '/etc/colab/primary.json'}]`.
@@ -44,11 +45,11 @@ An environment value always wins over the YAML file.
 | `accounts` | list[account] | `[]` | `COLAB_SCALER_ACCOUNTS` | Optional account list; omit for single-account behavior. See below. |
 | `session_prefix` | str | `'cml-colab-'` | `COLAB_SCALER_SESSION_PREFIX` | Session name prefix. `spin_down` refuses anything else. |
 | `resource_name` | str | `'gpu'` | `COLAB_SCALER_RESOURCE_NAME` | Worker-id resource label for GPU tiers. |
-| `tier_fallback` | list[str] or comma-separated string | `['L4', 'G4', 'T4']` | `COLAB_SCALER_TIER_FALLBACK` | GPU tiers tried in order for a queue with no `queue_tier_fallback`. |
+| `tier_limits` | dict[str, int] | `{}` | `COLAB_SCALER_TIER_LIMITS` | Per-account cap per tier, over every active session of that tier. |
 | `high_mem_tiers` | list[str] or comma-separated string | `[]` | `COLAB_SCALER_HIGH_MEM_TIERS` | GPU tiers requested with `--high-mem`. TPU tiers never take it. |
-| `max_account_l4` | int | `2` | `COLAB_SCALER_MAX_ACCOUNT_L4` | Per-account cap on every active L4 session, including unmanaged ones. |
+| `max_account_gpu` | int | None | `None` | `COLAB_SCALER_MAX_ACCOUNT_GPU` | Per-account cap on every active GPU session; `None` is no cap. |
 | `tpu_resource_name` | str | `'tpu'` | `COLAB_SCALER_TPU_RESOURCE_NAME` | Worker-id resource label for TPU tiers. |
-| `max_account_tpu` | int | `1` | `COLAB_SCALER_MAX_ACCOUNT_TPU` | Per-account cap on every active TPU session. |
+| `max_account_tpu` | int | None | `1` | `COLAB_SCALER_MAX_ACCOUNT_TPU` | Per-account cap on every active TPU session; `None` is no cap. |
 | `create_request_timeout_seconds` | float | `300.0` | `COLAB_SCALER_CREATE_REQUEST_TIMEOUT_SECONDS` or `CLEARML_COLAB_CREATE_REQUEST_TIMEOUT` | `COLAB_CLI_REQUEST_TIMEOUT` for `colab new`. |
 | `extra_vm_bash_script` | str | `''` | `COLAB_SCALER_EXTRA_VM_BASH_SCRIPT` | Extra bash appended to the bootstrap script. |
 
@@ -60,19 +61,43 @@ An environment value always wins over the YAML file.
 | `credentials_file` | `str = ""` | ADC JSON for this account (exported as the credentials file). |
 | `config_path` | `str = ""` | CLI session store; default `state_dir/accounts/<name>/sessions.json`. |
 | `auth_mode` | `str = ""` | Per-account auth mode; empty uses `colab.auth_mode`. |
-| `max_l4` | `int | None = None` | Per-account L4 cap; `None` uses `max_account_l4`. |
+| `tier_limits` | `dict[str, int] = {}` | Merged over `colab.tier_limits` for this account. |
+| `max_gpu` | `int | None = None` | Per-account GPU cap; `None` uses `max_account_gpu`. |
 | `max_tpu` | `int | None = None` | Per-account TPU cap; `None` uses `max_account_tpu`. |
 | `priority` | `int = 0` | Lower is preferred by the `priority` policy. |
 | `enabled` | `bool = True` | Disabled accounts are skipped. |
+
+## `pools`
+
+A pool binds a group of queues to the Colab tiers they may request. Without
+a `pools:` block one `default` pool exists: queue `default`, tiers `L4` and `T4`.
+Pools are served in declaration order, every queue belongs to exactly one pool,
+and a pool uses a single accelerator family (GPU or TPU). `extra_queues` lets a
+larger-tier pool drain queues of the same family when its workers are idle.
+
+| Key | Type | Default | Env | Description |
+| --- | --- | --- | --- | --- |
+| `pools` | list[pool] | `[{'name': 'default', 'queues': ['default'], 'tiers': ['L4', 'T4']}]` | `COLAB_SCALER_POOLS` | Pools of queues with their tiers; served in order. See below. |
+
+### `pools` entries
+
+| Key | Type and default | Description |
+| --- | --- | --- |
+| `name` | `str` | Unique, non-empty, no `:` or `/`. Required. |
+| `queues` | `list[str]` | ClearML queues this pool owns, in priority order. Required; a queue has one owner. |
+| `tiers` | `list[str]` | Colab tiers tried in order. Required; GPU and TPU tiers never share a pool. |
+| `extra_queues` | `list[str] = []` | Queues of the same accelerator family that this pool's workers also drain. |
+| `max_workers` | `int | None = None` | Cap on this pool's sessions; `None` leaves only the global cap. |
+| `idle_timeout_minutes` | `float | None = None` | `None` uses `scaler.idle_timeout_minutes`; `0` keeps this pool's workers warm. |
+| `min_cu_balance` | `float | None = None` | Balance floor for this pool; the strictest of global, pool, and tier applies. |
 
 ## `scaler`
 
 | Key | Type | Default | Env | Description |
 | --- | --- | --- | --- | --- |
-| `queues` | list[str] or comma-separated string | `['colab-p0', 'colab-p1', 'colab-p2']` | `COLAB_SCALER_QUEUES` | Watched queues in priority order. |
 | `max_workers` | int | `2` | `COLAB_SCALER_MAX_WORKERS` | Cap on managed plus booting sessions; external workers do not count. |
-| `high_priority_queues` | list[str] or comma-separated string | `['colab-p0']` | `COLAB_SCALER_HIGH_PRIORITY_QUEUES` | Queues that never have their tasks preempted. |
-| `preemptible_queues` | list[str] or comma-separated string | `['colab-p2']` | `COLAB_SCALER_PREEMPTIBLE_QUEUES` | Queues whose tagged tasks may be preempted. |
+| `high_priority_queues` | list[str] or comma-separated string | `[]` | `COLAB_SCALER_HIGH_PRIORITY_QUEUES` | Queues that preempt others; their tasks are never preempted. |
+| `preemptible_queues` | list[str] or comma-separated string | `[]` | `COLAB_SCALER_PREEMPTIBLE_QUEUES` | Queues whose tagged tasks may be preempted. |
 | `preemptible_tag` | str | `'preemptible'` | `COLAB_SCALER_PREEMPTIBLE_TAG` | Task tag that marks a task preemptible. |
 | `enable_preemption` | bool | `False` | `COLAB_SCALER_ENABLE_PREEMPTION` | Enable preemption. Off by default; needs the tag too. |
 | `preemption_wait_seconds` | float | `120.0` | `COLAB_SCALER_PREEMPTION_WAIT_SECONDS` | How long a preempted task may finish before it is reset. |
@@ -82,10 +107,8 @@ An environment value always wins over the YAML file.
 | `boot_grace_seconds` | float | `300.0` | `COLAB_SCALER_BOOT_GRACE_SECONDS` | Time a booting session may take before it is considered failed. |
 | `spin_up_cooldown_seconds` | float | `30.0` | `COLAB_SCALER_SPIN_UP_COOLDOWN_SECONDS` | Minimum time between two spin-ups of one lane. |
 | `max_alloc_backoff_seconds` | float | `120.0` | `COLAB_SCALER_MAX_ALLOC_BACKOFF_SECONDS` | Backoff after a failed allocation; other lanes still run. |
-| `idle_timeout_minutes` | float | `15.0` | `COLAB_SCALER_IDLE_TIMEOUT_MINUTES` | Idle time before an idle managed worker is stopped. |
-| `queue_tier_fallback` | mapping[str, list[str]] | `{}` | `COLAB_SCALER_QUEUE_TIER_FALLBACK` | Per queue: the tiers it may request. Default: `tier_fallback`. |
-| `tier_queues` | mapping[str, list[str]] | `{}` | `COLAB_SCALER_TIER_QUEUES` | Per tier: the queues its workers listen to, chosen after assignment. |
-| `tier_idle_timeout_minutes` | mapping[str, float] | `{}` | `COLAB_SCALER_TIER_IDLE_TIMEOUT_MINUTES` | Per tier idle time; `0` keeps the tier warm. |
+| `idle_timeout_minutes` | float | `15.0` | `COLAB_SCALER_IDLE_TIMEOUT_MINUTES` | Idle time before a worker is stopped; pools may override it. |
+| `tier_min_cu_balance` | mapping[str, float] | `{}` | `COLAB_SCALER_TIER_MIN_CU_BALANCE` | Per-tier balance floor; strictest of global, pool, tier wins. |
 | `enable_gpu_upgrade` | bool | `False` | `COLAB_SCALER_ENABLE_GPU_UPGRADE` | Enable the acquire-first live GPU upgrade. |
 | `upgrade_queue` | str | `'gpu-upgrade'` | `COLAB_SCALER_UPGRADE_QUEUE` | Queue the upgraded clone is enqueued on. |
 | `upgrade_tag` | str | `'migratable'` | `COLAB_SCALER_UPGRADE_TAG` | Task tag that makes a running task eligible for an upgrade. |
@@ -102,7 +125,6 @@ An environment value always wins over the YAML file.
 | `monitor_project` | str | `'DevOps'` | `COLAB_SCALER_MONITOR_PROJECT` | ClearML project of the monitor task. |
 | `monitor_task_name` | str | `'Colab Pool Monitor'` | `COLAB_SCALER_MONITOR_TASK_NAME` | Name of the monitor task. |
 | `min_cu_balance` | float | `0.0` | `COLAB_SCALER_MIN_CU_BALANCE` | No new VM below this total balance. `0` disables the fuse. |
-| `high_tier_min_cu_balance` | float | `0.0` | `COLAB_SCALER_HIGH_TIER_MIN_CU_BALANCE` | No G4/A100/H100 below this balance; L4/T4 keep serving. |
 | `warm_idle_alert_minutes` | float | `15.0` | `COLAB_SCALER_WARM_IDLE_ALERT_MINUTES` | Alert when a warm GPU is idle this long with work queued. |
 | `underutil_gpu_pct` | float | `40.0` | `COLAB_SCALER_UNDERUTIL_GPU_PCT` | `GPU_UNDERUTILIZED` threshold on utilization. |
 | `underutil_power_pct` | float | `60.0` | `COLAB_SCALER_UNDERUTIL_POWER_PCT` | `GPU_UNDERUTILIZED` threshold on power as % of TDP. |
@@ -124,10 +146,6 @@ An environment value always wins over the YAML file.
 | `webhook_timeout_seconds` | float | `10.0` | `COLAB_SCALER_WEBHOOK_TIMEOUT_SECONDS` | HTTP timeout for one webhook delivery. |
 | `monitor_forward_logs` | bool | `True` | `COLAB_SCALER_MONITOR_FORWARD_LOGS` | Forward redacted warnings and events to the monitor console. |
 | `state_dir` | str | `'/var/lib/clearml-colab-autoscaler'` | `COLAB_SCALER_STATE_DIR` | Directory for `state.json` and per-account CLI session stores. |
-
-### Queue names
-
-The default `['colab-p0', 'colab-p1', 'colab-p2']` is kept for compatibility with older deployments. New deployments should configure tiered queues (`gpu-high-*`, `gpu-mid-*`, `gpu-low-*`, `tpu-*`) as shown in `config.example.yaml`.
 
 ## `data_cache`
 

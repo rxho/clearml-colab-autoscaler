@@ -103,9 +103,17 @@ colab:
   accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
+pools:
+  - name: main                   # キューは 1 つ。まず L4、Colab が L4 を出さなければ T4
+    queues: [main]
+    tiers: [L4, T4]
 scaler:
   metrics_port: 9108             # Docker image default: /healthz on 127.0.0.1:9108
 ```
+
+プールはキューと、そこで依頼できる Colab のティアを結びつけます。キューが 1 つなら
+このファイルだけで動きます。TPU レーンを含む 4 プール構成は `config.example.yaml`
+を参照してください。
 
 ### 3. キューを作成して事前チェックを実行
 
@@ -134,8 +142,10 @@ clearml-colab-autoscaler status --config ./config/config.yaml
 ```python
 from clearml_colab_autoscaler import declare_datasets, ensure_datasets
 
-declare_datasets(task, {"corpus": {"url": "https://storage.example.com/corpus.tar.gz"}})  # task setup
-mounts = ensure_datasets(task)   # runtime: {"corpus": "/data/corpus"}
+declare_datasets(
+    task, {"corpus": {"url": "https://storage.example.com/corpus.tar.gz"}}
+)  # task setup
+mounts = ensure_datasets(task)  # runtime: {"corpus": "/data/corpus"}
 ```
 
 ガイド: [データセット](https://rxho.github.io/clearml-colab-autoscaler/guides/datasets/)。
@@ -145,7 +155,7 @@ mounts = ensure_datasets(task)   # runtime: {"corpus": "/data/corpus"}
 ```python
 from clearml_colab_autoscaler import MigrationHelper
 
-with MigrationHelper(task) as migration:            # registers the abort callback
+with MigrationHelper(task) as migration:  # registers the abort callback
     checkpoint, generation = migration.load_parent_checkpoint()
     migration.upload_checkpoint("ckpt/latest.pt")  # final upload releases the agent
 ```
@@ -159,7 +169,7 @@ colab:
   accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
-      max_l4: 2
+      tier_limits: {L4: 2}
     - name: secondary
       credentials_file: /etc/colab/secondary.json
       max_tpu: 1
@@ -170,16 +180,24 @@ scaler:
 
 ガイド: [マルチアカウントプール](https://rxho.github.io/clearml-colab-autoscaler/guides/multi-account/)。
 
-### ネイティブ Colab TPU
+### GPU と TPU のプール
 
 ```yaml
-scaler:
-  queues: [gpu-high-p0, gpu-low-p1, tpu-p0, tpu-p1]
-  queue_tier_fallback:
-    gpu-high-p0: [G4, A100, H100]
-    gpu-low-p1: [T4]
-    tpu-p0: [V5E1]
-    tpu-p1: [V5E1]        # or [V6E1]
+pools:                           # この順に扱う。各プールは 1 種類のアクセラレータのみ
+  - name: gpu-high
+    queues: [gpu-high-p0, gpu-high-p1]
+    tiers: [G4, A100, H100]
+    min_cu_balance: 100          # CU 残高が 100 を切ると高価なティアは待機
+  - name: gpu-low
+    queues: [gpu-low-p0, gpu-low-p1]
+    tiers: [L4, T4]
+    max_workers: 2               # プール単位の上限。全体の max_workers は別に効く
+  - name: tpu
+    queues: [tpu-p0, tpu-p1]
+    tiers: [V5E1]                # または [V6E1]
+colab:
+  tier_limits: {L4: 2}           # アカウント単位。稼働中の全セッションを数える
+  max_account_tpu: 1
 ```
 
 ガイド: [TPU](https://rxho.github.io/clearml-colab-autoscaler/guides/tpu/)。

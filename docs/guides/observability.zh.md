@@ -50,7 +50,7 @@ scaler:
 | 其他情况 | `503` |
 
 ```json
-{"status": "ok", "version": "0.9.2", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
+{"status": "ok", "version": "0.10.0", "last_tick_age_seconds": 4.1, "clearml_ok": true, "colab_ok": true, "accounts_total": 2, "accounts_healthy": 2}
 ```
 
 Docker 镜像默认开启了这些端点：`COLAB_SCALER_METRICS_PORT=9108` 和 `COLAB_SCALER_METRICS_BIND=127.0.0.1` 是镜像默认值，所以镜像的 `HEALTHCHECK` 会每 30 秒通过回环地址调用一次 `/healthz`，不需要额外配置，容器外也访问不到。设置 `COLAB_SCALER_METRICS_PORT=0` 可同时关闭服务和健康探测。在 `--once` 或 `--dry-run` 下不会启动该服务。

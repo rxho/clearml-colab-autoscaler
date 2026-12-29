@@ -14,6 +14,7 @@ from pathlib import Path
 from clearml_colab_autoscaler import config as config_module
 
 ROOT = Path(__file__).resolve().parents[1]
+POOLS_DEFAULT = "[{'name': 'default', 'queues': ['default'], 'tiers': ['L4', 'T4']}]"
 TARGET = ROOT / "docs" / "reference" / "configuration.md"
 TARGET_ZH = ROOT / "docs" / "reference" / "configuration.zh.md"
 
@@ -37,18 +38,18 @@ DESCRIPTIONS: dict[str, str] = {
     "colab.colab_bin": "Alias for `bin`.",
     "colab.auth_mode": "Auth mode passed as `colab --auth=<mode>`.",
     "colab.accounts": "Optional account list; omit for single-account behavior.",
+    "pools.pools": "Pools of queues with their tiers; served in order.",
     "colab.session_prefix": "Session name prefix. `spin_down` refuses anything else.",
     "colab.resource_name": "Worker-id resource label for GPU tiers.",
     "colab.tpu_resource_name": "Worker-id resource label for TPU tiers.",
-    "colab.tier_fallback": "GPU tiers tried in order for a queue with no `queue_tier_fallback`.",
+    "colab.tier_limits": "Per-account cap per tier, over every active session of that tier.",
     "colab.high_mem_tiers": "GPU tiers requested with `--high-mem`. TPU tiers never take it.",
-    "colab.max_account_l4": "Per-account cap on every active L4 session, including unmanaged ones.",
-    "colab.max_account_tpu": "Per-account cap on every active TPU session.",
+    "colab.max_account_gpu": "Per-account cap on every active GPU session; `None` is no cap.",
+    "colab.max_account_tpu": "Per-account cap on every active TPU session; `None` is no cap.",
     "colab.create_request_timeout_seconds": "`COLAB_CLI_REQUEST_TIMEOUT` for `colab new`.",
     "colab.extra_vm_bash_script": "Extra bash appended to the bootstrap script.",
-    "scaler.queues": "Watched queues in priority order.",
     "scaler.max_workers": "Cap on managed plus booting sessions; external workers do not count.",
-    "scaler.high_priority_queues": "Queues that never have their tasks preempted.",
+    "scaler.high_priority_queues": "Queues that preempt others; their tasks are never preempted.",
     "scaler.preemptible_queues": "Queues whose tagged tasks may be preempted.",
     "scaler.preemptible_tag": "Task tag that marks a task preemptible.",
     "scaler.enable_preemption": "Enable preemption. Off by default; needs the tag too.",
@@ -59,10 +60,7 @@ DESCRIPTIONS: dict[str, str] = {
     "scaler.boot_grace_seconds": "Time a booting session may take before it is considered failed.",
     "scaler.spin_up_cooldown_seconds": "Minimum time between two spin-ups of one lane.",
     "scaler.max_alloc_backoff_seconds": "Backoff after a failed allocation; other lanes still run.",
-    "scaler.idle_timeout_minutes": "Idle time before an idle managed worker is stopped.",
-    "scaler.queue_tier_fallback": "Per queue: the tiers it may request. Default: `tier_fallback`.",
-    "scaler.tier_queues": "Per tier: the queues its workers listen to, chosen after assignment.",
-    "scaler.tier_idle_timeout_minutes": "Per tier idle time; `0` keeps the tier warm.",
+    "scaler.idle_timeout_minutes": "Idle time before a worker is stopped; pools may override it.",
     "scaler.enable_gpu_upgrade": "Enable the acquire-first live GPU upgrade.",
     "scaler.upgrade_queue": "Queue the upgraded clone is enqueued on.",
     "scaler.upgrade_tag": "Task tag that makes a running task eligible for an upgrade.",
@@ -79,7 +77,7 @@ DESCRIPTIONS: dict[str, str] = {
     "scaler.monitor_project": "ClearML project of the monitor task.",
     "scaler.monitor_task_name": "Name of the monitor task.",
     "scaler.min_cu_balance": "No new VM below this total balance. `0` disables the fuse.",
-    "scaler.high_tier_min_cu_balance": "No G4/A100/H100 below this balance; L4/T4 keep serving.",
+    "scaler.tier_min_cu_balance": "Per-tier balance floor; strictest of global, pool, tier wins.",
     "scaler.warm_idle_alert_minutes": "Alert when a warm GPU is idle this long with work queued.",
     "scaler.underutil_gpu_pct": "`GPU_UNDERUTILIZED` threshold on utilization.",
     "scaler.underutil_power_pct": "`GPU_UNDERUTILIZED` threshold on power as % of TDP.",
@@ -136,10 +134,45 @@ ACCOUNTS: list[tuple[str, str, str]] = [
         "CLI session store; default `state_dir/accounts/<name>/sessions.json`.",
     ),
     ("auth_mode", 'str = ""', "Per-account auth mode; empty uses `colab.auth_mode`."),
-    ("max_l4", "int | None = None", "Per-account L4 cap; `None` uses `max_account_l4`."),
+    ("tier_limits", "dict[str, int] = {}", "Merged over `colab.tier_limits` for this account."),
+    ("max_gpu", "int | None = None", "Per-account GPU cap; `None` uses `max_account_gpu`."),
     ("max_tpu", "int | None = None", "Per-account TPU cap; `None` uses `max_account_tpu`."),
     ("priority", "int = 0", "Lower is preferred by the `priority` policy."),
     ("enabled", "bool = True", "Disabled accounts are skipped."),
+]
+
+POOLS: list[tuple[str, str, str]] = [
+    ("name", "str", "Unique, non-empty, no `:` or `/`. Required."),
+    (
+        "queues",
+        "list[str]",
+        "ClearML queues this pool owns, in priority order. Required; a queue has one owner.",
+    ),
+    (
+        "tiers",
+        "list[str]",
+        "Colab tiers tried in order. Required; GPU and TPU tiers never share a pool.",
+    ),
+    (
+        "extra_queues",
+        "list[str] = []",
+        "Queues of the same accelerator family that this pool's workers also drain.",
+    ),
+    (
+        "max_workers",
+        "int | None = None",
+        "Cap on this pool's sessions; `None` leaves only the global cap.",
+    ),
+    (
+        "idle_timeout_minutes",
+        "float | None = None",
+        "`None` uses `scaler.idle_timeout_minutes`; `0` keeps this pool's workers warm.",
+    ),
+    (
+        "min_cu_balance",
+        "float | None = None",
+        "Balance floor for this pool; the strictest of global, pool, and tier applies.",
+    ),
 ]
 
 
@@ -168,18 +201,18 @@ DESCRIPTIONS_ZH: dict[str, str] = {
     "colab.colab_bin": "`bin` 的兼容别名。",
     "colab.auth_mode": "以 `colab --auth=<mode>` 传入的认证方式。",
     "colab.accounts": "可选的账号列表；省略即单账号模式。",
+    "pools.pools": "队列与其档位的分组，按声明顺序服务。",
     "colab.session_prefix": "会话名前缀，`spin_down` 拒绝停止其他前缀的会话。",
     "colab.resource_name": "GPU 档位在 worker id 中的资源标签。",
     "colab.tpu_resource_name": "TPU 档位在 worker id 中的资源标签。",
-    "colab.tier_fallback": "队列没有 `queue_tier_fallback` 条目时依次尝试的 GPU 档位。",
+    "colab.tier_limits": "单账号各档位的会话上限，按该档位全部活跃会话计数。",
     "colab.high_mem_tiers": "需要加 `--high-mem` 的 GPU 档位；TPU 档位从不添加。",
-    "colab.max_account_l4": "单账号 L4 会话上限，包含非托管会话（如 `manual-*`）。",
-    "colab.max_account_tpu": "单账号 TPU 会话上限，包含非托管会话。",
+    "colab.max_account_gpu": "单账号 GPU 会话总上限，包含非托管会话；`None` 表示不限。",
+    "colab.max_account_tpu": "单账号 TPU 会话总上限，包含非托管会话；`None` 表示不限。",
     "colab.create_request_timeout_seconds": "`colab new` 的超时；冷启动 TPU 很慢。",
     "colab.extra_vm_bash_script": "追加到 bootstrap 脚本末尾的 bash 片段。",
-    "scaler.queues": "按优先级排列的监听队列。",
     "scaler.max_workers": "托管会话加启动中会话的上限；外部 worker 不计入。",
-    "scaler.high_priority_queues": "其中的任务永不被抢占的队列。",
+    "scaler.high_priority_queues": "可触发抢占的队列；其中的任务永不被抢占。",
     "scaler.preemptible_queues": "其中带标签的任务可被抢占的队列。",
     "scaler.preemptible_tag": "标记任务可被抢占的标签。",
     "scaler.enable_preemption": "启用抢占，默认关闭，还需任务带标签。",
@@ -190,10 +223,7 @@ DESCRIPTIONS_ZH: dict[str, str] = {
     "scaler.boot_grace_seconds": "启动中的会话超过该时长仍未就绪即判为失败。",
     "scaler.spin_up_cooldown_seconds": "同一 lane 两次 spin-up 的最小间隔。",
     "scaler.max_alloc_backoff_seconds": "分配失败后的退避上限，避免阻塞其他 lane。",
-    "scaler.idle_timeout_minutes": "托管的空闲 worker 多久后停止。",
-    "scaler.queue_tier_fallback": "按队列限定可申请的档位；未列出的队列用 `tier_fallback`。",
-    "scaler.tier_queues": "按档位指定其 worker 监听的队列，在档位确定后生效。",
-    "scaler.tier_idle_timeout_minutes": "按档位的空闲超时；`0` 表示保持常驻直到老化。",
+    "scaler.idle_timeout_minutes": "空闲 worker 多久后停止；pool 可单独覆盖。",
     "scaler.enable_gpu_upgrade": "启用「先申请、后切换」的在线 GPU 升配。",
     "scaler.upgrade_queue": "升配后的克隆任务入队的队列。",
     "scaler.upgrade_tag": "带此标签的运行中任务才允许升配。",
@@ -210,7 +240,7 @@ DESCRIPTIONS_ZH: dict[str, str] = {
     "scaler.monitor_project": "监控任务所在的 ClearML 项目。",
     "scaler.monitor_task_name": "监控任务名称。",
     "scaler.min_cu_balance": "总余额低于该值时不再新建 VM，`0` 表示关闭。",
-    "scaler.high_tier_min_cu_balance": "余额低于该值时不分配 G4/A100/H100；L4/T4 不受影响。",
+    "scaler.tier_min_cu_balance": "按档位的余额下限；全局、pool、档位三者取最严。",
     "scaler.warm_idle_alert_minutes": "常驻 GPU 空闲超过该时长且队列有任务时告警。",
     "scaler.underutil_gpu_pct": "`GPU_UNDERUTILIZED` 的利用率阈值。",
     "scaler.underutil_power_pct": "`GPU_UNDERUTILIZED` 的功耗阈值（占 TDP 的百分比）。",
@@ -263,10 +293,41 @@ ACCOUNTS_ZH: list[tuple[str, str, str]] = [
     ),
     ("config_path", 'str = ""', "CLI 会话存储，默认在 `state_dir/accounts/<name>/` 下。"),
     ("auth_mode", 'str = ""', "账号级认证方式；留空则沿用 `colab.auth_mode`。"),
-    ("max_l4", "int | None = None", "账号级 L4 上限；`None` 表示用 `max_account_l4`。"),
-    ("max_tpu", "int | None = None", "账号级 TPU 上限；`None` 表示用 `max_account_tpu`。"),
+    ("tier_limits", "dict[str, int] = {}", "叠加在 `colab.tier_limits` 之上的账号级档位上限。"),
+    ("max_gpu", "int | None = None", "账号级 GPU 总上限；`None` 表示用 `max_account_gpu`。"),
+    ("max_tpu", "int | None = None", "账号级 TPU 总上限；`None` 表示用 `max_account_tpu`。"),
     ("priority", "int = 0", "`priority` 策略下数值越小越优先。"),
     ("enabled", "bool = True", "设为 false 的账号会被跳过。"),
+]
+
+POOLS_ZH: list[tuple[str, str, str]] = [
+    ("name", "str", "唯一、非空，不含 `:` 或 `/`，必填。"),
+    (
+        "queues",
+        "list[str]",
+        "该 pool 拥有的 ClearML 队列，按优先级排列，必填；一个队列只属于一个 pool。",
+    ),
+    (
+        "tiers",
+        "list[str]",
+        "依次尝试的 Colab 档位，必填；GPU 与 TPU 档位不能同属一个 pool。",
+    ),
+    (
+        "extra_queues",
+        "list[str] = []",
+        "同一加速器类型下，该 pool 的 worker 顺带消费的其他队列。",
+    ),
+    ("max_workers", "int | None = None", "该 pool 的会话上限；`None` 表示只受全局上限约束。"),
+    (
+        "idle_timeout_minutes",
+        "float | None = None",
+        "`None` 用 `scaler.idle_timeout_minutes`；`0` 表示该 pool 的 worker 常驻。",
+    ),
+    (
+        "min_cu_balance",
+        "float | None = None",
+        "该 pool 的余额下限；全局、pool、档位三者取最严。",
+    ),
 ]
 
 TYPE_TEXT_ZH = {
@@ -274,12 +335,13 @@ TYPE_TEXT_ZH = {
     "dict[str, str]": "mapping[str, str]",
     "dict[str, list[str]]": "mapping[str, list[str]]",
     "dict[str, float]": "mapping[str, float]",
+    "dict[str, int]": "mapping[str, int]",
 }
 
 TEXT_ZH = {
     "title": "# 配置参考",
     "intro": [
-        "`clearml:`、`colab:`、`scaler:`、`data_cache:`、`keepalive:` 与 `bootstrap:`",
+        "`clearml:`、`colab:`、`pools:`、`scaler:`、`data_cache:`、`keepalive:` 与 `bootstrap:`",
         "下的全部配置项。",
         "未知 key 会被拒绝。本页由 `scripts/gen_config_docs.py` 从",
         "`src/clearml_colab_autoscaler/config.py` 生成，二者不一致时单测会失败。",
@@ -288,7 +350,8 @@ TEXT_ZH = {
     "env_body": [
         "每个字段都可以用大写的 `COLAB_SCALER_<FIELD>` 设置，例如",
         "`COLAB_SCALER_MIN_CU_BALANCE=20`。列表和映射使用 JSON（`COLAB_SCALER_ACCOUNTS`、",
-        "`COLAB_SCALER_QUEUE_TIER_FALLBACK`），普通列表也接受逗号分隔的字符串。",
+        "`COLAB_SCALER_POOLS`、`COLAB_SCALER_TIER_MIN_CU_BALANCE`），",
+        "普通列表也接受逗号分隔的字符串。",
         "环境变量的值始终优先于 YAML 文件。",
         "",
         "`colab.accounts` 同样可用 JSON 设置："
@@ -296,15 +359,17 @@ TEXT_ZH = {
     ],
     "header": "| 字段 | 类型 | 默认值 | 环境变量 | 说明 |",
     "see_below": "见下文。",
-    "queues_title": "### 队列命名",
-    "queues_note": (
-        "默认值 `['colab-p0', 'colab-p1', 'colab-p2']` 仅为兼容旧部署而保留。"
-        "新部署应按 `config.example.yaml` 配置分层队列"
-        "（`gpu-high-*`、`gpu-mid-*`、`gpu-low-*`、`tpu-*`）。"
-    ),
     "or": " 或 ",
     "accounts_title": "### `colab.accounts` 条目",
     "accounts_header": "| 字段 | 类型与默认值 | 说明 |",
+    "pools_title": "## `pools`",
+    "pools_intro": [
+        "一个 pool 把一组队列和它们可申请的 Colab 档位绑在一起。省略时只有一个",
+        "`default` pool：队列 `default`，档位 `L4`、`T4`。pool 按声明顺序服务，",
+        "队列属于且仅属于一个 pool，每个 pool 只用一种加速器（GPU 或 TPU）。",
+        "`extra_queues` 让高档位 pool 的 worker 在空闲时顺带消费同类型的其他队列。",
+    ],
+    "pools_entries_title": "### `pools` 条目",
 }
 
 
@@ -333,8 +398,8 @@ def _type_text(annotation: object, zh: bool = False) -> str:
 TEXT_EN = {
     "title": "# Configuration reference",
     "intro": [
-        "Every key under `clearml:`, `colab:`, `scaler:`, `data_cache:`, `keepalive:`, and",
-        "`bootstrap:`. Unknown keys are rejected. This page is generated from",
+        "Every key under `clearml:`, `colab:`, `pools:`, `scaler:`, `data_cache:`, `keepalive:`,",
+        "and `bootstrap:`. Unknown keys are rejected. This page is generated from",
         "`src/clearml_colab_autoscaler/config.py` by `scripts/gen_config_docs.py`, and a unit",
         "test fails when the two disagree.",
     ],
@@ -342,7 +407,8 @@ TEXT_EN = {
     "env_body": [
         "Every field can be set with `COLAB_SCALER_<FIELD>` in upper case, for example",
         "`COLAB_SCALER_MIN_CU_BALANCE=20`. Lists and mappings take JSON (`COLAB_SCALER_ACCOUNTS`,",
-        "`COLAB_SCALER_QUEUE_TIER_FALLBACK`); plain lists also accept a comma-separated string.",
+        "`COLAB_SCALER_POOLS`, `COLAB_SCALER_TIER_MIN_CU_BALANCE`); plain lists also accept a",
+        "comma-separated string.",
         "An environment value always wins over the YAML file.",
         "",
         "`colab.accounts` entries also read from JSON: "
@@ -350,15 +416,18 @@ TEXT_EN = {
     ],
     "header": "| Key | Type | Default | Env | Description |",
     "see_below": " See below.",
-    "queues_title": "### Queue names",
-    "queues_note": (
-        "The default `['colab-p0', 'colab-p1', 'colab-p2']` is kept for compatibility "
-        "with older deployments. New deployments should configure tiered queues "
-        "(`gpu-high-*`, `gpu-mid-*`, `gpu-low-*`, `tpu-*`) as shown in `config.example.yaml`."
-    ),
     "or": " or ",
     "accounts_title": "### `colab.accounts` entries",
     "accounts_header": "| Key | Type and default | Description |",
+    "pools_title": "## `pools`",
+    "pools_intro": [
+        "A pool binds a group of queues to the Colab tiers they may request. Without",
+        "a `pools:` block one `default` pool exists: queue `default`, tiers `L4` and `T4`.",
+        "Pools are served in declaration order, every queue belongs to exactly one pool,",
+        "and a pool uses a single accelerator family (GPU or TPU). `extra_queues` lets a",
+        "larger-tier pool drain queues of the same family when its workers are idle.",
+    ],
+    "pools_entries_title": "### `pools` entries",
 }
 
 
@@ -367,6 +436,7 @@ def render(lang: str = "en") -> str:
     zh = lang == "zh"
     text = TEXT_ZH if zh else TEXT_EN
     descriptions, accounts = (DESCRIPTIONS_ZH, ACCOUNTS_ZH) if zh else (DESCRIPTIONS, ACCOUNTS)
+    pool_entries = POOLS_ZH if zh else POOLS
     types: dict[str, object] = {
         f.name: f.type for f in dataclasses.fields(config_module.ScalerConfig)
     }
@@ -376,6 +446,7 @@ def render(lang: str = "en") -> str:
     by_field = {
         config_module._SECTIONS[path.split(".", 1)[0]][path.split(".", 1)[1]]: prose
         for path, prose in descriptions.items()
+        if path.split(".", 1)[0] in config_module._SECTIONS
     }
     rule = "| --- | --- | --- | --- | --- |"
     for section in ["clearml", "colab", "scaler", "data_cache", "keepalive", "bootstrap"]:
@@ -400,8 +471,6 @@ def render(lang: str = "en") -> str:
                 f"{description} |"
             )
         lines.append("")
-        if section == "scaler":
-            lines += [text["queues_title"], "", text["queues_note"], ""]
         if section == "colab":
             lines += [
                 text["accounts_title"],
@@ -409,6 +478,21 @@ def render(lang: str = "en") -> str:
                 text["accounts_header"],
                 "| --- | --- | --- |",
                 *[f"| `{name}` | `{typ}` | {prose} |" for name, typ, prose in accounts],
+                "",
+                text["pools_title"],
+                "",
+                *text["pools_intro"],
+                "",
+                text["header"],
+                rule,
+                f"| `pools` | list[pool] | `{POOLS_DEFAULT}` | `COLAB_SCALER_POOLS` | "
+                f"{descriptions['pools.pools']}{text['see_below']} |",
+                "",
+                text["pools_entries_title"],
+                "",
+                text["accounts_header"],
+                "| --- | --- | --- |",
+                *[f"| `{name}` | `{typ}` | {prose} |" for name, typ, prose in pool_entries],
                 "",
             ]
     return "\n".join(lines) + "\n"

@@ -2,9 +2,9 @@
 
 ## HTTP 412 from `colab new`
 
-`412` is an allocation refusal: the account has no matching runtime available right now. The scaler treats it like any allocation failure: the account and tier cool down for 120 seconds, the next account in policy order is tried, then the next tier in the queue's `queue_tier_fallback`.
+`412` is an allocation refusal: the account has no matching runtime available right now. The scaler treats it like any allocation failure: the account and tier cool down for 120 seconds, the next account in policy order is tried, then the next tier of the queue's pool.
 
-- Confirm with `clearml-colab-autoscaler status`: the account's sessions may already sit at `max_account_l4` or `max_account_tpu`.
+- Confirm with `clearml-colab-autoscaler status`: the account's sessions may already sit at a `tier_limits`, `max_account_gpu`, or `max_account_tpu` cap.
 - Add accounts or lower the per-account caps.
 - If every account refuses, the tick logs `SPIN_UP_FAILED` for the queue and retries after `max_alloc_backoff_seconds`.
 

@@ -101,9 +101,16 @@ colab:
   accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
+pools:
+  - name: main                   # 一个队列；优先 L4，Colab 给不出 L4 时退到 T4
+    queues: [main]
+    tiers: [L4, T4]
 scaler:
   metrics_port: 9108             # Docker image default: /healthz on 127.0.0.1:9108
 ```
+
+pool 把一组队列和它们可申请的 Colab 档位绑在一起。单队列场景这一份文件就够了；
+`config.example.yaml` 给出了带 TPU lane 的四 pool 完整布局。
 
 ### 3. 创建队列并做一次预检
 
@@ -132,8 +139,10 @@ clearml-colab-autoscaler status --config ./config/config.yaml
 ```python
 from clearml_colab_autoscaler import declare_datasets, ensure_datasets
 
-declare_datasets(task, {"corpus": {"url": "https://storage.example.com/corpus.tar.gz"}})  # task setup
-mounts = ensure_datasets(task)   # runtime: {"corpus": "/data/corpus"}
+declare_datasets(
+    task, {"corpus": {"url": "https://storage.example.com/corpus.tar.gz"}}
+)  # task setup
+mounts = ensure_datasets(task)  # runtime: {"corpus": "/data/corpus"}
 ```
 
 指南：[数据集缓存](https://rxho.github.io/clearml-colab-autoscaler/zh/guides/datasets/)。
@@ -143,7 +152,7 @@ mounts = ensure_datasets(task)   # runtime: {"corpus": "/data/corpus"}
 ```python
 from clearml_colab_autoscaler import MigrationHelper
 
-with MigrationHelper(task) as migration:            # registers the abort callback
+with MigrationHelper(task) as migration:  # registers the abort callback
     checkpoint, generation = migration.load_parent_checkpoint()
     migration.upload_checkpoint("ckpt/latest.pt")  # final upload releases the agent
 ```
@@ -157,7 +166,7 @@ colab:
   accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
-      max_l4: 2
+      tier_limits: {L4: 2}
     - name: secondary
       credentials_file: /etc/colab/secondary.json
       max_tpu: 1
@@ -168,16 +177,24 @@ scaler:
 
 指南：[多账号算力池](https://rxho.github.io/clearml-colab-autoscaler/zh/guides/multi-account/)。
 
-### 原生 TPU
+### GPU 与 TPU pool
 
 ```yaml
-scaler:
-  queues: [gpu-high-p0, gpu-low-p1, tpu-p0, tpu-p1]
-  queue_tier_fallback:
-    gpu-high-p0: [G4, A100, H100]
-    gpu-low-p1: [T4]
-    tpu-p0: [V5E1]
-    tpu-p1: [V5E1]        # or [V6E1]
+pools:                           # 按此顺序服务；每个 pool 只用一种加速器
+  - name: gpu-high
+    queues: [gpu-high-p0, gpu-high-p1]
+    tiers: [G4, A100, H100]
+    min_cu_balance: 100          # 余额低于 100 CU 时，高档位暂停分配
+  - name: gpu-low
+    queues: [gpu-low-p0, gpu-low-p1]
+    tiers: [L4, T4]
+    max_workers: 2               # pool 级上限，仍受全局 max_workers 约束
+  - name: tpu
+    queues: [tpu-p0, tpu-p1]
+    tiers: [V5E1]                # 或 [V6E1]
+colab:
+  tier_limits: {L4: 2}           # 单账号上限，按全部活跃会话计数
+  max_account_tpu: 1
 ```
 
 指南：[原生 TPU](https://rxho.github.io/clearml-colab-autoscaler/zh/guides/tpu/)。

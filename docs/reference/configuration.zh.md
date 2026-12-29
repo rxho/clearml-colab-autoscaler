@@ -1,6 +1,6 @@
 # 配置参考
 
-`clearml:`、`colab:`、`scaler:`、`data_cache:`、`keepalive:` 与 `bootstrap:`
+`clearml:`、`colab:`、`pools:`、`scaler:`、`data_cache:`、`keepalive:` 与 `bootstrap:`
 下的全部配置项。
 未知 key 会被拒绝。本页由 `scripts/gen_config_docs.py` 从
 `src/clearml_colab_autoscaler/config.py` 生成，二者不一致时单测会失败。
@@ -9,7 +9,8 @@
 
 每个字段都可以用大写的 `COLAB_SCALER_<FIELD>` 设置，例如
 `COLAB_SCALER_MIN_CU_BALANCE=20`。列表和映射使用 JSON（`COLAB_SCALER_ACCOUNTS`、
-`COLAB_SCALER_QUEUE_TIER_FALLBACK`），普通列表也接受逗号分隔的字符串。
+`COLAB_SCALER_POOLS`、`COLAB_SCALER_TIER_MIN_CU_BALANCE`），
+普通列表也接受逗号分隔的字符串。
 环境变量的值始终优先于 YAML 文件。
 
 `colab.accounts` 同样可用 JSON 设置：`[{'name': 'primary', 'credentials_file': '/etc/colab/primary.json'}]`。
@@ -44,11 +45,11 @@
 | `accounts` | list[account] | `[]` | `COLAB_SCALER_ACCOUNTS` | 可选的账号列表；省略即单账号模式。见下文。 |
 | `session_prefix` | str | `'cml-colab-'` | `COLAB_SCALER_SESSION_PREFIX` | 会话名前缀，`spin_down` 拒绝停止其他前缀的会话。 |
 | `resource_name` | str | `'gpu'` | `COLAB_SCALER_RESOURCE_NAME` | GPU 档位在 worker id 中的资源标签。 |
-| `tier_fallback` | list[str] 或逗号分隔的字符串 | `['L4', 'G4', 'T4']` | `COLAB_SCALER_TIER_FALLBACK` | 队列没有 `queue_tier_fallback` 条目时依次尝试的 GPU 档位。 |
+| `tier_limits` | dict[str, int] | `{}` | `COLAB_SCALER_TIER_LIMITS` | 单账号各档位的会话上限，按该档位全部活跃会话计数。 |
 | `high_mem_tiers` | list[str] 或逗号分隔的字符串 | `[]` | `COLAB_SCALER_HIGH_MEM_TIERS` | 需要加 `--high-mem` 的 GPU 档位；TPU 档位从不添加。 |
-| `max_account_l4` | int | `2` | `COLAB_SCALER_MAX_ACCOUNT_L4` | 单账号 L4 会话上限，包含非托管会话（如 `manual-*`）。 |
+| `max_account_gpu` | int | None | `None` | `COLAB_SCALER_MAX_ACCOUNT_GPU` | 单账号 GPU 会话总上限，包含非托管会话；`None` 表示不限。 |
 | `tpu_resource_name` | str | `'tpu'` | `COLAB_SCALER_TPU_RESOURCE_NAME` | TPU 档位在 worker id 中的资源标签。 |
-| `max_account_tpu` | int | `1` | `COLAB_SCALER_MAX_ACCOUNT_TPU` | 单账号 TPU 会话上限，包含非托管会话。 |
+| `max_account_tpu` | int | None | `1` | `COLAB_SCALER_MAX_ACCOUNT_TPU` | 单账号 TPU 会话总上限，包含非托管会话；`None` 表示不限。 |
 | `create_request_timeout_seconds` | float | `300.0` | `COLAB_SCALER_CREATE_REQUEST_TIMEOUT_SECONDS` 或 `CLEARML_COLAB_CREATE_REQUEST_TIMEOUT` | `colab new` 的超时；冷启动 TPU 很慢。 |
 | `extra_vm_bash_script` | str | `''` | `COLAB_SCALER_EXTRA_VM_BASH_SCRIPT` | 追加到 bootstrap 脚本末尾的 bash 片段。 |
 
@@ -60,19 +61,42 @@
 | `credentials_file` | `str = ""` | 该账号的 ADC JSON，导出为 `GOOGLE_APPLICATION_CREDENTIALS`。 |
 | `config_path` | `str = ""` | CLI 会话存储，默认在 `state_dir/accounts/<name>/` 下。 |
 | `auth_mode` | `str = ""` | 账号级认证方式；留空则沿用 `colab.auth_mode`。 |
-| `max_l4` | `int | None = None` | 账号级 L4 上限；`None` 表示用 `max_account_l4`。 |
-| `max_tpu` | `int | None = None` | 账号级 TPU 上限；`None` 表示用 `max_account_tpu`。 |
+| `tier_limits` | `dict[str, int] = {}` | 叠加在 `colab.tier_limits` 之上的账号级档位上限。 |
+| `max_gpu` | `int | None = None` | 账号级 GPU 总上限；`None` 表示用 `max_account_gpu`。 |
+| `max_tpu` | `int | None = None` | 账号级 TPU 总上限；`None` 表示用 `max_account_tpu`。 |
 | `priority` | `int = 0` | `priority` 策略下数值越小越优先。 |
 | `enabled` | `bool = True` | 设为 false 的账号会被跳过。 |
+
+## `pools`
+
+一个 pool 把一组队列和它们可申请的 Colab 档位绑在一起。省略时只有一个
+`default` pool：队列 `default`，档位 `L4`、`T4`。pool 按声明顺序服务，
+队列属于且仅属于一个 pool，每个 pool 只用一种加速器（GPU 或 TPU）。
+`extra_queues` 让高档位 pool 的 worker 在空闲时顺带消费同类型的其他队列。
+
+| 字段 | 类型 | 默认值 | 环境变量 | 说明 |
+| --- | --- | --- | --- | --- |
+| `pools` | list[pool] | `[{'name': 'default', 'queues': ['default'], 'tiers': ['L4', 'T4']}]` | `COLAB_SCALER_POOLS` | 队列与其档位的分组，按声明顺序服务。见下文。 |
+
+### `pools` 条目
+
+| 字段 | 类型与默认值 | 说明 |
+| --- | --- | --- |
+| `name` | `str` | 唯一、非空，不含 `:` 或 `/`，必填。 |
+| `queues` | `list[str]` | 该 pool 拥有的 ClearML 队列，按优先级排列，必填；一个队列只属于一个 pool。 |
+| `tiers` | `list[str]` | 依次尝试的 Colab 档位，必填；GPU 与 TPU 档位不能同属一个 pool。 |
+| `extra_queues` | `list[str] = []` | 同一加速器类型下，该 pool 的 worker 顺带消费的其他队列。 |
+| `max_workers` | `int | None = None` | 该 pool 的会话上限；`None` 表示只受全局上限约束。 |
+| `idle_timeout_minutes` | `float | None = None` | `None` 用 `scaler.idle_timeout_minutes`；`0` 表示该 pool 的 worker 常驻。 |
+| `min_cu_balance` | `float | None = None` | 该 pool 的余额下限；全局、pool、档位三者取最严。 |
 
 ## `scaler`
 
 | 字段 | 类型 | 默认值 | 环境变量 | 说明 |
 | --- | --- | --- | --- | --- |
-| `queues` | list[str] 或逗号分隔的字符串 | `['colab-p0', 'colab-p1', 'colab-p2']` | `COLAB_SCALER_QUEUES` | 按优先级排列的监听队列。 |
 | `max_workers` | int | `2` | `COLAB_SCALER_MAX_WORKERS` | 托管会话加启动中会话的上限；外部 worker 不计入。 |
-| `high_priority_queues` | list[str] 或逗号分隔的字符串 | `['colab-p0']` | `COLAB_SCALER_HIGH_PRIORITY_QUEUES` | 其中的任务永不被抢占的队列。 |
-| `preemptible_queues` | list[str] 或逗号分隔的字符串 | `['colab-p2']` | `COLAB_SCALER_PREEMPTIBLE_QUEUES` | 其中带标签的任务可被抢占的队列。 |
+| `high_priority_queues` | list[str] 或逗号分隔的字符串 | `[]` | `COLAB_SCALER_HIGH_PRIORITY_QUEUES` | 可触发抢占的队列；其中的任务永不被抢占。 |
+| `preemptible_queues` | list[str] 或逗号分隔的字符串 | `[]` | `COLAB_SCALER_PREEMPTIBLE_QUEUES` | 其中带标签的任务可被抢占的队列。 |
 | `preemptible_tag` | str | `'preemptible'` | `COLAB_SCALER_PREEMPTIBLE_TAG` | 标记任务可被抢占的标签。 |
 | `enable_preemption` | bool | `False` | `COLAB_SCALER_ENABLE_PREEMPTION` | 启用抢占，默认关闭，还需任务带标签。 |
 | `preemption_wait_seconds` | float | `120.0` | `COLAB_SCALER_PREEMPTION_WAIT_SECONDS` | 被抢占的任务可自行结束的时间，超时才 reset。 |
@@ -82,10 +106,8 @@
 | `boot_grace_seconds` | float | `300.0` | `COLAB_SCALER_BOOT_GRACE_SECONDS` | 启动中的会话超过该时长仍未就绪即判为失败。 |
 | `spin_up_cooldown_seconds` | float | `30.0` | `COLAB_SCALER_SPIN_UP_COOLDOWN_SECONDS` | 同一 lane 两次 spin-up 的最小间隔。 |
 | `max_alloc_backoff_seconds` | float | `120.0` | `COLAB_SCALER_MAX_ALLOC_BACKOFF_SECONDS` | 分配失败后的退避上限，避免阻塞其他 lane。 |
-| `idle_timeout_minutes` | float | `15.0` | `COLAB_SCALER_IDLE_TIMEOUT_MINUTES` | 托管的空闲 worker 多久后停止。 |
-| `queue_tier_fallback` | mapping[str, list[str]] | `{}` | `COLAB_SCALER_QUEUE_TIER_FALLBACK` | 按队列限定可申请的档位；未列出的队列用 `tier_fallback`。 |
-| `tier_queues` | mapping[str, list[str]] | `{}` | `COLAB_SCALER_TIER_QUEUES` | 按档位指定其 worker 监听的队列，在档位确定后生效。 |
-| `tier_idle_timeout_minutes` | mapping[str, float] | `{}` | `COLAB_SCALER_TIER_IDLE_TIMEOUT_MINUTES` | 按档位的空闲超时；`0` 表示保持常驻直到老化。 |
+| `idle_timeout_minutes` | float | `15.0` | `COLAB_SCALER_IDLE_TIMEOUT_MINUTES` | 空闲 worker 多久后停止；pool 可单独覆盖。 |
+| `tier_min_cu_balance` | mapping[str, float] | `{}` | `COLAB_SCALER_TIER_MIN_CU_BALANCE` | 按档位的余额下限；全局、pool、档位三者取最严。 |
 | `enable_gpu_upgrade` | bool | `False` | `COLAB_SCALER_ENABLE_GPU_UPGRADE` | 启用「先申请、后切换」的在线 GPU 升配。 |
 | `upgrade_queue` | str | `'gpu-upgrade'` | `COLAB_SCALER_UPGRADE_QUEUE` | 升配后的克隆任务入队的队列。 |
 | `upgrade_tag` | str | `'migratable'` | `COLAB_SCALER_UPGRADE_TAG` | 带此标签的运行中任务才允许升配。 |
@@ -102,7 +124,6 @@
 | `monitor_project` | str | `'DevOps'` | `COLAB_SCALER_MONITOR_PROJECT` | 监控任务所在的 ClearML 项目。 |
 | `monitor_task_name` | str | `'Colab Pool Monitor'` | `COLAB_SCALER_MONITOR_TASK_NAME` | 监控任务名称。 |
 | `min_cu_balance` | float | `0.0` | `COLAB_SCALER_MIN_CU_BALANCE` | 总余额低于该值时不再新建 VM，`0` 表示关闭。 |
-| `high_tier_min_cu_balance` | float | `0.0` | `COLAB_SCALER_HIGH_TIER_MIN_CU_BALANCE` | 余额低于该值时不分配 G4/A100/H100；L4/T4 不受影响。 |
 | `warm_idle_alert_minutes` | float | `15.0` | `COLAB_SCALER_WARM_IDLE_ALERT_MINUTES` | 常驻 GPU 空闲超过该时长且队列有任务时告警。 |
 | `underutil_gpu_pct` | float | `40.0` | `COLAB_SCALER_UNDERUTIL_GPU_PCT` | `GPU_UNDERUTILIZED` 的利用率阈值。 |
 | `underutil_power_pct` | float | `60.0` | `COLAB_SCALER_UNDERUTIL_POWER_PCT` | `GPU_UNDERUTILIZED` 的功耗阈值（占 TDP 的百分比）。 |
@@ -124,10 +145,6 @@
 | `webhook_timeout_seconds` | float | `10.0` | `COLAB_SCALER_WEBHOOK_TIMEOUT_SECONDS` | 单次 webhook 投递的 HTTP 超时。 |
 | `monitor_forward_logs` | bool | `True` | `COLAB_SCALER_MONITOR_FORWARD_LOGS` | 把脱敏后的告警与生命周期事件转发到监控任务控制台。 |
 | `state_dir` | str | `'/var/lib/clearml-colab-autoscaler'` | `COLAB_SCALER_STATE_DIR` | `state.json` 与各账号 CLI 会话存储所在的目录。 |
-
-### 队列命名
-
-默认值 `['colab-p0', 'colab-p1', 'colab-p2']` 仅为兼容旧部署而保留。新部署应按 `config.example.yaml` 配置分层队列（`gpu-high-*`、`gpu-mid-*`、`gpu-low-*`、`tpu-*`）。
 
 ## `data_cache`
 

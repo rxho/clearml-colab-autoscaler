@@ -6,7 +6,7 @@ A reference stack for the autoscaler sidecar: multi-account ADC mounts, a native
 | --- | --- |
 | `compose.yaml` | `colab-autoscaler` sidecar with `COLAB_SCALER_METRICS_PORT=9108`, read-only ADC mounts, optional Prometheus |
 | `prometheus.yml` | One scrape job for `colab-autoscaler:9108` |
-| `colab-autoscaler.multi-account.yaml` | Two accounts, TPU queues, metrics, webhook settings |
+| `colab-autoscaler.multi-account.yaml` | Two accounts, three pools (two GPU, one TPU), metrics, webhook settings |
 | `cloudflared-config.example.yml` | Ingress for `clearml`, `clearml-api`, `clearml-files` |
 
 ## Start it

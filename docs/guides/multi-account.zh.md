@@ -7,18 +7,23 @@
 ```yaml
 colab:
   accounts:
+  tier_limits: {L4: 2}        # 对所有账号生效，账号可自行覆盖
+  max_account_tpu: 1
+  accounts:
     - name: primary
       credentials_file: /etc/colab/primary.json
-      max_l4: 2
+      tier_limits: {L4: 3, A100: 1}
+      max_gpu: 6              # 该账号任意 GPU 档位的会话总数，含非托管会话
       max_tpu: 1
       priority: 0
     - name: secondary
       credentials_file: /etc/colab/secondary.json
-      max_l4: 1
+      tier_limits: {L4: 1}
       priority: 1
 scaler:
   account_selection_policy: highest_balance
   min_cu_balance: 20
+  tier_min_cu_balance: {G4: 100, A100: 100, H100: 150}
 ```
 
 - `name` 必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`。
@@ -63,16 +68,18 @@ volumes:
 ## 成本熔断
 
 - `min_cu_balance > 0`：低于下限的账号不再分配新运行时。当所有账号都低于下限时，不会创建任何运行时，并在该 tick 记录 `SKIP_LOW_BALANCE`。设为 `0` 则关闭熔断。
-- `high_tier_min_cu_balance > 0`：只从该次分配的层级列表中过滤掉 `G4`、`A100` 和 `H100`，`L4` 和 `T4` 仍可继续使用。
+- `tier_min_cu_balance`：按档位设置余额下限。某个档位没有任何账号付得起时，它从该次分配的档位列表中剔除，便宜的档位照常服务。key 统一转为大写。
+- `pools[].min_cu_balance`：只约束一个 pool 的下限。每个档位取全局、pool、档位三者中最严的一个。
 
 ## 单账号上限
 
 | 配置 | 作用范围 |
 | --- | --- |
-| 账号上的 `max_l4`，否则取 `colab.max_account_l4`（默认 2） | 该账号上所有活跃的 L4 会话，包括 `manual-*` 等非托管会话 |
+| 账号上的 `tier_limits`，叠加在 `colab.tier_limits` 之上（默认无） | 该账号上该档位的所有活跃会话，包括 `manual-*` 等非托管会话 |
+| 账号上的 `max_gpu`，否则取 `colab.max_account_gpu`（默认无） | 该账号上所有 GPU 会话，不分档位 |
 | 账号上的 `max_tpu`，否则取 `colab.max_account_tpu`（默认 1） | 该账号上所有活跃的 TPU 会话 |
 
-`max_l4` 和 `max_tpu` 是由你控制的单账号安全上限，实际并发数取决于 Colab 订阅档位和当时的可用容量。实际使用中账号的 GPU 配额和 TPU 配额相互独立，因此一个 GPU 运行时和一个 TPU 运行时可以同时运行。
+每个上限都按 CLI 列出的该账号全部会话计数，不只看 scaler 自己创建的那些。某个账号到达上限时，会按策略顺序尝试下一个账号，再尝试下一个档位；一个账号满员不会卡住整个 pool。实际并发数取决于 Colab 订阅档位和当时的可用容量，账号的 GPU 配额和 TPU 配额相互独立，因此一个 GPU 运行时和一个 TPU 运行时可以同时运行。
 
 ## 故障转移
 

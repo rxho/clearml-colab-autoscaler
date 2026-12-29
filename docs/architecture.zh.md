@@ -73,10 +73,10 @@ scaler 和 runtime 位于不同的网络，彼此从不直接通信，一切都�
 - **分配不用短超时。** `colab new` 以 `COLAB_CLI_ASSIGN_RETRIES=0` 和
   `create_request_timeout_seconds`（默认 300）运行，因为冷启动的 TPU 分配
   很慢。请求确实超时时，scaler 会继续盯着端点，等它出现后清理掉。
-- **GPU 和 TPU 队列绝不混用。** 队列或升级路径同时包含两个家族时，
-  `validate()` 会拒绝该配置。`tier_queues` 在档位分配之后才解析，所以 T4
-  绝不会监听为更大 GPU 准备的队列。TPU runtime 以 `clearml-agent --cpu-only`
-  加 `PJRT_DEVICE=TPU` 运行。
+- **GPU 和 TPU 队列绝不混用。** 一个 pool 只用一种加速器；pool、`extra_queues`
+  或升级路径同时包含两个家族时，`validate()` 会拒绝该配置。worker 的队列列表
+  由所属 pool 生成，所以 T4 绝不会监听为更大 GPU 准备的队列。TPU runtime 以
+  `clearml-agent --cpu-only` 加 `PJRT_DEVICE=TPU` 运行。
 - **恢复保留产物。** 有迭代或产物的任务会被克隆，并沿用原来的 `org_pip`
   需求，而不是被重置。同一条任务链路上的恢复在
   `max_orphan_recoveries` 处停止。
@@ -133,8 +133,10 @@ scaler 或 driver 实例上运行。
 
 ## 配置
 
-所有设置都在一个 YAML 文件里，共六个部分：`clearml`、`colab`、
-`scaler`、`data_cache`、`keepalive` 和 `bootstrap`。未知键会被拒绝而不是
+所有设置都在一个 YAML 文件里，共七个部分：`clearml`、`colab`、`pools`、
+`scaler`、`data_cache`、`keepalive` 和 `bootstrap`。pool 把一组队列和它们可申请的
+Colab 档位绑在一起；不写 `pools:` 时只有一个 `default` pool，监听 `default` 队列，
+档位为 `L4` 和 `T4`。未知键会被拒绝而不是
 忽略，所以拼写错误不会悄悄关掉某项保护。每个字段都有
 `COLAB_SCALER_<FIELD>` 环境变量覆盖，优先级高于文件。
 [配置参考](reference/configuration.md)列出了每个键的类型和默认值。

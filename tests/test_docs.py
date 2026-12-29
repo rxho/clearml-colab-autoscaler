@@ -28,7 +28,14 @@ EXPECTED_EXAMPLES = {
     "cloud_driver_plugin",
     "docker-compose-stack",
 }
-SECTIONS = ["clearml", "colab", "scaler", "data_cache", "keepalive", "bootstrap"]
+SECTIONS = ["clearml", "colab", "pools", "scaler", "data_cache", "keepalive", "bootstrap"]
+
+
+def test_pool_entries_are_all_documented() -> None:
+    for path in CONFIG_DOCS.values():
+        text = path.read_text(encoding="utf-8")
+        for field in config_module.PoolConfig.__dataclass_fields__:
+            assert f"| `{field}` |" in text, f"{path.name}: {field}"
 
 
 def _load_generator() -> Any:
@@ -66,7 +73,9 @@ def test_configuration_reference_covers_exactly_the_yaml_keys(lang: str) -> None
     documented = _documented_keys(CONFIG_DOCS[lang])
     assert set(documented) == set(SECTIONS)
     for section in SECTIONS:
-        assert documented[section] == set(config_module._SECTIONS[section]), section
+        # `pools` is a top-level list; its entries have their own table below it.
+        expected = {"pools"} if section == "pools" else set(config_module._SECTIONS[section])
+        assert documented[section] == expected, section
 
 
 @pytest.mark.parametrize("lang", sorted(CONFIG_DOCS))

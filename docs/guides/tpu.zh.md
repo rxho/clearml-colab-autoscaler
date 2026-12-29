@@ -5,19 +5,21 @@ Colab TPU v5e 和 v6e 运行时是独立层级：`V5E1` 和 `V6E1`。它们有�
 ## 队列
 
 ```yaml
-scaler:
-  queues: [gpu-high-p0, gpu-low-p1, tpu-p0, tpu-p1]
-  queue_tier_fallback:
-    gpu-high-p0: [G4, A100, H100]
-    gpu-low-p1: [T4]
-    tpu-p0: [V5E1]
-    tpu-p1: [V5E1]        # 或 [V6E1]
-  tier_queues:
-    V5E1: [tpu-p0, tpu-p1]
-    V6E1: [tpu-p0, tpu-p1]
+pools:
+  - name: gpu-high
+    queues: [gpu-high-p0, gpu-high-p1]
+    tiers: [G4, A100, H100]
+  - name: gpu-low
+    queues: [gpu-low-p0, gpu-low-p1]
+    tiers: [L4, T4]
+  - name: tpu
+    queues: [tpu-p0, tpu-p1]
+    tiers: [V5E1]          # 或 [V6E1]
+colab:
+  max_account_tpu: 1
 ```
 
-`validate()` 会拒绝以下配置：同一队列混用 GPU 层级和 TPU 层级、TPU 层级监听 GPU 队列，或在升级路径中混用不同系列。
+TPU pool 就是档位为 TPU 档位的 pool。`validate()` 会拒绝以下配置：同一个 pool 混用 GPU 档位和 TPU 档位、`extra_queues` 指向另一系列的 pool，或升级路径跨系列。worker 的队列列表由所属 pool 生成，所以 TPU runtime 绝不会监听 GPU 队列。
 
 ## TPU 运行时的创建过程
 
@@ -39,9 +41,9 @@ Colab 的 TPU v5e 镜像自带 PyTorch 原生的 `TorchTPU` 后端（即 `Privat
 ```python
 import torch
 
-torch.accelerator.is_available()                              # True on a TPU runtime
-torch.accelerator.current_accelerator().type == "tpu"        # the check to gate on
-torch.accelerator.synchronize()                               # instead of torch.tpu.synchronize()
+torch.accelerator.is_available()  # True on a TPU runtime
+torch.accelerator.current_accelerator().type == "tpu"  # the check to gate on
+torch.accelerator.synchronize()  # instead of torch.tpu.synchronize()
 ```
 
 不要使用 `torch.tpu.is_available()` 或 `torch.tpu.synchronize()`：原生后端注册在 `torch.accelerator` 下，而那两个入口并非在每个构建中都存在。

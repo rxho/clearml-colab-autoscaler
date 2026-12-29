@@ -38,12 +38,13 @@ colab:
   # accounts:
   #   - name: primary
   #     credentials_file: /etc/colab/primary/adc.json
-  #     max_l4: 2          # optional per-account L4 cap (default: max_account_l4)
-  #     max_tpu: 1         # optional per-account TPU cap (default: max_account_tpu)
-  #     priority: 0        # lower value is preferred by the `priority` policy
+  #     tier_limits: {L4: 2}   # per-tier cap for this account (default: none)
+  #     max_gpu: 4             # optional cap on this account's GPU sessions
+  #     max_tpu: 1             # optional cap on this account's TPU sessions
+  #     priority: 0            # lower value is preferred by the `priority` policy
   #   - name: secondary
   #     credentials_file: /etc/colab/secondary/adc.json
-  #     max_l4: 1
+  #     max_gpu: 1
   #     enabled: true
   # Ironclad guard: spin_down refuses any session that does not start with this prefix.
   # Sibling sessions such as manual-* are never stopped.
@@ -51,18 +52,45 @@ colab:
   resource_name: gpu
   # Worker-id resource label for TPU tiers (V5E1/V6E1); they are never ":gpu:".
   tpu_resource_name: tpu
-  tier_fallback:
-    - L4
-    - G4
-    - T4
+  # Per-tier concurrency cap per account, applied on top of any per-account
+  # tier_limits. Counts EVERY active session of that tier, including unmanaged
+  # ones such as a notebook opened by hand. Example: {L4: 2, A100: 1}
+  tier_limits: {}
   # Tiers that should be requested with --high-mem. Empty by default.
   # GPU-only: TPU tiers never take --high-mem.
   high_mem_tiers: []
-  # Counts EVERY active Hardware: L4 session on the account, including unmanaged ones.
-  max_account_l4: 2
-  # Account-wide TPU concurrency cap (counts every active TPU session).
+  # Cap on all active GPU sessions per account, any tier, managed or not.
+  # null means no total GPU cap.
+  max_account_gpu: null
+  # Cap on all active TPU sessions per account. Colab allows one TPU runtime
+  # per account, so the default is 1; null means unlimited.
   max_account_tpu: 1
   extra_vm_bash_script: ""
+
+# One pool per group of queues that share a set of Colab tiers. Pools are
+# served in order of declaration. Each pool runs ONE accelerator family, and a
+# queue belongs to exactly one pool.
+pools:
+  - name: gpu-high
+    queues: [gpu-high-p0, gpu-high-p1]
+    tiers: [G4, A100, H100]
+    idle_timeout_minutes: 15
+  - name: gpu-mid
+    queues: [gpu-mid-p0, gpu-mid-p1]
+    tiers: [L4]
+    # 0 keeps this pool's workers warm even when idle.
+    idle_timeout_minutes: 0
+    # Idle L4 workers also drain the low queues.
+    extra_queues: [gpu-low-p0, gpu-low-p1]
+  - name: gpu-low
+    queues: [gpu-low-p0, gpu-low-p1]
+    tiers: [T4]
+    idle_timeout_minutes: 15
+  # V6E1 is also supported: tiers: [V6E1].
+  - name: tpu
+    queues: [tpu-p0, tpu-p1]
+    tiers: [V5E1]
+    idle_timeout_minutes: 5
 
 scaler:
   # Allocate independent lanes in background threads; --once stays synchronous.
@@ -96,51 +124,6 @@ scaler:
   # often, so a stuck pool cannot flood a channel.
   webhook_cooldown_seconds: 1800
   webhook_timeout_seconds: 10
-  # GPU lanes plus a TPU lane; GPU and TPU queues are strictly isolated.
-  queues:
-    - gpu-high-p0
-    - gpu-high-p1
-    - gpu-mid-p0
-    - gpu-mid-p1
-    - gpu-low-p0
-    - gpu-low-p1
-    - tpu-p0
-    - tpu-p1
-  # Queues omitted here keep using tier_fallback. GPU and TPU tiers must never
-  # share a queue.
-  queue_tier_fallback:
-    gpu-high-p0: [G4, A100, H100]
-    gpu-high-p1: [G4, A100, H100]
-    gpu-mid-p0: [L4]
-    gpu-mid-p1: [L4]
-    gpu-low-p0: [T4]
-    gpu-low-p1: [T4]
-    # V6E1 is also supported: [V6E1].
-    tpu-p0: [V5E1]
-    tpu-p1: [V5E1]
-  # Chosen after the assigned tier is known, so a T4 never watches a larger lane.
-  tier_queues:
-    G4: [gpu-high-p0, gpu-high-p1]
-    A100: [gpu-high-p0, gpu-high-p1]
-    H100: [gpu-high-p0, gpu-high-p1]
-    L4: [gpu-upgrade, gpu-mid-p0, gpu-mid-p1, gpu-low-p0, gpu-low-p1]
-    T4: [gpu-low-p0, gpu-low-p1]
-    V5E1: [tpu-p0, tpu-p1]
-    V6E1: [tpu-p0, tpu-p1]
-  # 0 means keep the tier warm until the age drain. Other tiers use idle_timeout_minutes.
-  tier_idle_timeout_minutes:
-    L4: 0
-    G4: 20
-    A100: 15
-    H100: 10
-    T4: 15
-    # Short idle reclaim for TPUs, not keep-warm.
-    V5E1: 5
-    V6E1: 5
-  # Managed Colab sessions plus booting sessions. External free workers do not count.
-  max_workers: 2
-  # Per-lane cap. A failed G4/A100/H100 attempt must not freeze L4 or T4 for 15 minutes.
-  max_alloc_backoff_seconds: 120
   high_priority_queues:
     - gpu-high-p0
     - gpu-mid-p0
@@ -157,6 +140,8 @@ scaler:
   # clone_if_progress (default) clones when it has artifacts or iterations > 0,
   # always_clone always clones (parent preserved), reset requeues in place.
   orphan_recovery_mode: clone_if_progress
+  # The queue an upgraded clone is enqueued on. An L4 worker listens to it in
+  # front of its own pool's queues; no pool needs to own it.
   upgrade_queue: gpu-upgrade
   upgrade_tag: migratable
   upgrade_from_tiers: [T4]
@@ -171,6 +156,7 @@ scaler:
   worker_online_timeout_seconds: 120
   boot_grace_seconds: 300
   spin_up_cooldown_seconds: 30
+  # Idle timeout for pools that do not set their own.
   idle_timeout_minutes: 15
   # Colab Pro+ runtimes die near 24h. Drain at 15h so a 6-8h training run has
   # hours of buffer before the hard recycle wall, and stop only once idle.
@@ -183,10 +169,11 @@ scaler:
   monitor_interval_seconds: 300
   monitor_project: DevOps
   monitor_task_name: Colab Pool Monitor
-  # Cost fuses. 0 disables. Below min_cu_balance no new VM is created at all;
-  # below high_tier_min_cu_balance only low-cost tiers (L4/T4, ...) spin up.
+  # Cost fuses. 0 disables. Below min_cu_balance no new VM is created at all.
+  # A pool may add its own min_cu_balance, and a tier its own floor here; the
+  # strictest of the three applies. Example: {G4: 100, A100: 100, H100: 150}
   min_cu_balance: 0
-  high_tier_min_cu_balance: 0
+  tier_min_cu_balance: {}
   # Diagnostics only alert; they never stop a warm session.
   warm_idle_alert_minutes: 15
   underutil_gpu_pct: 40

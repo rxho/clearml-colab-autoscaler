@@ -39,11 +39,28 @@ def main() -> None:
     print(f"instance_type_key: {driver.instance_type_key()}")
     print(f"instance_id_command: {driver.instance_id_command()}")
     print(f"session_prefix: {driver.session_prefix} (spin_down refuses anything else)")
-    for queue, tiers in driver.queue_tier_fallback.items():
-        print(f"  {queue}: {' -> '.join(tiers)}")
+    for pool in config.pools:
+        extra = f" (+{', '.join(pool.extra_queues)})" if pool.extra_queues else ""
+        print(f"  {pool.name}: {', '.join(pool.queues)}{extra} -> {' -> '.join(pool.tiers)}")
     accounts = config.resolved_accounts()
     print(f"accounts: {', '.join(account.name for account in accounts)}")
     print(f"multi-account: {driver.is_multi_account}")
+    print(f"tier_limits: {driver.tier_limits}")
+    print(f"max_account_gpu: {driver.max_account_gpu}, max_account_tpu: {driver.max_account_tpu}")
+
+    # The resource dict a caller hands to spin_up_worker. A standalone driver
+    # takes its limits from here; the scaler fills them in from the pools.
+    resource = {
+        "tier_fallback": ["L4", "T4"],
+        "queues": ["main"],
+        "tier_limits": {"L4": 2},
+        "max_account_gpu": None,
+        "max_account_tpu": 1,
+        "min_cu_balance": 0.0,
+        "tier_min_cu_balance": {},
+    }
+    print(f"resolve_tiers: {driver.resolve_tiers(resource)}")
+    print(f"resolve_queues_for_tier(L4): {driver.resolve_queues_for_tier(resource, 'L4', 'main')}")
 
     # The ironclad guard: a non-managed id never reaches `colab stop`.
     try:

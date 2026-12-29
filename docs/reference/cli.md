@@ -67,6 +67,7 @@ Pre-flight checks with a PASS / WARN / FAIL table.
 | Check | Covers |
 | --- | --- |
 | `config` | The YAML parses and validates |
+| `pools` | Each pool's queues, tiers, and caps |
 | `state_dir` | The directory is writable |
 | `colab_bin` | The `colab` binary runs |
 | `clearml_api`, `clearml_queues` | The API is reachable and every watched queue exists |
@@ -77,7 +78,7 @@ Exit code is `1` when any check is FAIL, else `0`.
 
 ### `status`
 
-Read-only view of accounts, sessions, workers, and backlog.
+Read-only view of pools, accounts with their limits, sessions, workers, and backlog.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -85,7 +86,7 @@ Read-only view of accounts, sessions, workers, and backlog.
 | `--json` | off | Print the snapshot as JSON |
 | `--timeout <seconds>` | 10 | Timeout per network call |
 
-Sections: **Accounts** (balance, sessions), **Sessions** (managed and unmanaged, tier, state, queue), **Workers** (id, managed or external, tier, `BUSY` / `IDLE` / `OFFLINE`), **Backlog**.
+Sections: **Pools** (queues, tiers, caps), **Accounts** (balance, limits, sessions), **Sessions** (managed and unmanaged, tier, state, queue), **Workers** (id, managed or external, tier, `BUSY` / `IDLE` / `OFFLINE`), **Backlog**.
 
 ## `clearml-colab-prefetch`
 

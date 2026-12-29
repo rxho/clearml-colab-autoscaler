@@ -82,10 +82,11 @@ for allocation and failover, [GPU upgrade](guides/gpu-upgrade.md) for step 5,
   `COLAB_CLI_ASSIGN_RETRIES=0` and `create_request_timeout_seconds` (default
   300), because a cold TPU assignment is slow. When a request does time out,
   the scaler keeps watching for the endpoint and cleans it up.
-- **GPU and TPU queues never mix.** `validate()` rejects a config where a queue
-  or an upgrade path contains both families. `tier_queues` is resolved after
-  the tier is assigned, so a T4 never listens to a queue meant for a larger
-  GPU. A TPU runtime runs `clearml-agent --cpu-only` with `PJRT_DEVICE=TPU`.
+- **GPU and TPU queues never mix.** A pool uses one accelerator family, and
+  `validate()` rejects a config that mixes them in a pool, in an `extra_queues`
+  entry, or in an upgrade path. A worker's queue list comes from its pool, so
+  a T4 never listens to a queue meant for a larger GPU. A TPU runtime runs
+  `clearml-agent --cpu-only` with `PJRT_DEVICE=TPU`.
 - **Recovery keeps artifacts.** A task with iterations or artifacts is cloned,
   with its original `org_pip` requirements, instead of being reset. Recovery
   along one lineage stops at `max_orphan_recoveries`.
@@ -143,8 +144,10 @@ their own, so their methods only run on scaler or driver instances.
 
 ## Configuration
 
-All settings live in one YAML file with six sections: `clearml`, `colab`,
-`scaler`, `data_cache`, `keepalive`, and `bootstrap`. Unknown keys are
+All settings live in one YAML file with seven sections: `clearml`, `colab`,
+`pools`, `scaler`, `data_cache`, `keepalive`, and `bootstrap`. A pool binds
+queues to the Colab tiers they may request; without a `pools:` block one
+`default` pool watches the `default` queue with `L4` and `T4`. Unknown keys are
 rejected rather than ignored, so a typo cannot silently disable a safety.
 Every field has a `COLAB_SCALER_<FIELD>` environment override that wins over
 the file. The [Configuration reference](reference/configuration.md) lists each

@@ -18,7 +18,7 @@
 ```python
 from clearml_colab_autoscaler import MigrationHelper
 
-with MigrationHelper(task) as migration:            # registers the abort callback
+with MigrationHelper(task) as migration:  # registers the abort callback
     checkpoint, generation = migration.load_parent_checkpoint()
     ...
     migration.upload_checkpoint("ckpt/latest.pt")  # sets the artifact on the task
@@ -53,16 +53,22 @@ for step in range(start, total):
 ## 配置
 
 ```yaml
+pools:
+  - name: gpu-mid
+    queues: [gpu-mid-p0]
+    tiers: [L4]
+  - name: gpu-low
+    queues: [gpu-low-p0]
+    tiers: [T4]
 scaler:
   enable_gpu_upgrade: true
   upgrade_queue: gpu-upgrade
   upgrade_tag: migratable
   upgrade_from_tiers: [T4]
   upgrade_to_tiers: [L4]
-  tier_queues:
-    L4: [gpu-upgrade, gpu-mid-p0]
-    T4: [gpu-low-p0]
 ```
+
+升配后的 worker 先监听 `upgrade_queue`，再监听所有提供目标档位的 pool 的队列，因此克隆任务总会被优先取走。`upgrade_queue` 不需要属于任何 pool；开启升配后 `init-queues` 会创建它。
 
 `upgrade_queue` 必须是只有目标层级监听的队列。
 

@@ -2,9 +2,9 @@
 
 ## `colab new` 返回 HTTP 412
 
-`412` 表示分配被拒：该账号当前没有可用的匹配 runtime。scaler 把它当作普通的分配失败处理：该账号和档位冷却 120 秒，然后按策略顺序尝试下一个账号，再尝试队列 `queue_tier_fallback` 中的下一个档位。
+`412` 表示分配被拒：该账号当前没有可用的匹配 runtime。scaler 把它当作普通的分配失败处理：该账号和档位冷却 120 秒，然后按策略顺序尝试下一个账号，再尝试该队列所属 pool 的下一个档位。
 
-- 用 `clearml-colab-autoscaler status` 确认：该账号的会话数可能已达 `max_account_l4` 或 `max_account_tpu`。
+- 用 `clearml-colab-autoscaler status` 确认：该账号的会话数可能已达 `tier_limits`、`max_account_gpu` 或 `max_account_tpu` 的上限。
 - 增加账号，或降低单账号上限。
 - 如果所有账号都拒绝，该 tick 会为队列记录 `SPIN_UP_FAILED`，并在 `max_alloc_backoff_seconds` 后重试。
 
