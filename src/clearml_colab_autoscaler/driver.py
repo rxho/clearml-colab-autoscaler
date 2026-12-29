@@ -23,7 +23,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -92,6 +92,41 @@ class _AccountSlot:
     max_gpu: int | None
     max_tpu: int | None
     priority: int
+
+
+@dataclass
+class _AccountSnapshot:
+    healthy: list[_AccountSlot] = field(default_factory=list)
+    before_endpoints: dict[str, set[str]] = field(default_factory=dict)
+    active_by_tier: dict[str, Counter[str]] = field(default_factory=dict)
+    active_gpu: dict[str, int] = field(default_factory=dict)
+    active_tpu: dict[str, int] = field(default_factory=dict)
+    active_managed: dict[str, int] = field(default_factory=dict)
+    existing: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class _AllocationPolicy:
+    resource: dict
+    account_balances: dict[str, float]
+    min_cu_balance: float
+    tier_floors: dict[str, float]
+    resource_limits: dict[str, int]
+    selection_policy: str
+    high_mem_tiers: set[str]
+
+
+@dataclass(frozen=True)
+class _AllocationAttempt:
+    session_name: str | None = None
+    failure: str = ""
+    error: Exception | None = None
+
+
+@dataclass
+class _AllocationFailures:
+    last_transient: Exception | None = None
+    non_transient: bool = False
 
 
 @attr.s
@@ -395,29 +430,78 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
         queue_name: str,
         task_id: str,
     ) -> str | None:
-        # ClearML types the base hook as returning None; the scaler reads the
-        # session name this returns.
+        """Allocate the first admissible account and tier, then bootstrap it."""
         tiers = self.resolve_tiers(resource)
-        multi = self.is_multi_account
-        account_balances: dict[str, float] = dict(resource.get("account_balances") or {})
-        min_cu_balance = float(resource.get("min_cu_balance") or 0.0)
-        # The scaler merges pool and global floors into this per-tier map.
-        tier_floors = {
-            str(key).upper(): float(value)
-            for key, value in dict(resource.get("tier_min_cu_balance") or {}).items()
-        }
-        resource_limits = {
-            str(key).upper(): int(value)
-            for key, value in dict(resource.get("tier_limits") or {}).items()
-        }
-        policy = str(resource.get("account_selection_policy") or self.account_selection_policy)
-        before_endpoints: dict[str, set[str]] = {}
-        active_by_tier: dict[str, Counter[str]] = {}
-        active_gpu: dict[str, int] = {}
-        active_tpu: dict[str, int] = {}
-        active_managed: dict[str, int] = {}
-        existing: set[str] = set()
-        healthy: list[_AccountSlot] = []
+        policy = self._allocation_policy(resource)
+        snapshot = self._collect_account_snapshot()
+        now = self._clock()
+        rr_cursor = 0
+        if policy.selection_policy == "round_robin" and snapshot.healthy:
+            with self._meta_lock:
+                rr_cursor = self._rr_cursor
+                self._rr_cursor += 1
+        failures = _AllocationFailures()
+        for tier in tiers:
+            ordered = self._ordered_accounts(
+                snapshot.healthy,
+                tier.upper(),
+                policy.account_balances,
+                policy.selection_policy,
+                now,
+                active_counts=snapshot.active_managed,
+                rr_cursor=rr_cursor,
+            )
+            for slot in ordered:
+                if not self._account_admits_tier(slot, tier, policy, snapshot):
+                    continue
+                session_name = self.make_session_name(tier, snapshot.existing)
+                # A failover retry on another account must get a fresh name.
+                snapshot.existing.add(session_name)
+                worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
+                attempt = self._allocate_on_account(
+                    slot=slot,
+                    session_name=session_name,
+                    tier=tier,
+                    worker_id=worker_id,
+                    resource=resource,
+                    queue_name=queue_name,
+                    task_id=task_id,
+                    before_endpoints=snapshot.before_endpoints[slot.name],
+                    high_mem=(not is_tpu_tier(tier)) and tier.upper() in policy.high_mem_tiers,
+                )
+                if attempt.session_name:
+                    return attempt.session_name
+                if not self._record_failed_attempt(attempt, slot, tier, failures):
+                    return None
+        if failures.last_transient is not None and not failures.non_transient:
+            raise failures.last_transient
+        self.logger.error("all accelerator tiers failed allocation: %s", ", ".join(tiers))
+        return None
+
+    def _allocation_policy(self, resource: dict) -> _AllocationPolicy:
+        """Normalize resource-scoped admission settings once per allocation."""
+        configured_high_mem = resource.get("high_mem_tiers") or self.high_mem_tiers
+        return _AllocationPolicy(
+            resource=resource,
+            account_balances=dict(resource.get("account_balances") or {}),
+            min_cu_balance=float(resource.get("min_cu_balance") or 0.0),
+            tier_floors={
+                str(key).upper(): float(value)
+                for key, value in dict(resource.get("tier_min_cu_balance") or {}).items()
+            },
+            resource_limits={
+                str(key).upper(): int(value)
+                for key, value in dict(resource.get("tier_limits") or {}).items()
+            },
+            selection_policy=str(
+                resource.get("account_selection_policy") or self.account_selection_policy
+            ),
+            high_mem_tiers={str(tier).upper() for tier in configured_high_mem},
+        )
+
+    def _collect_account_snapshot(self) -> _AccountSnapshot:
+        """Count every account's sessions, refusing allocation on unknown caps."""
+        snapshot = _AccountSnapshot()
         first_transient: ColabTransientError | None = None
         for slot in self._slots():
             try:
@@ -430,223 +514,219 @@ class ColabDriver(OrphanWatchMixin, CloudDriver):
                 if first_transient is None:
                     first_transient = exc
                 continue
-            healthy.append(slot)
-            before_endpoints[slot.name] = {
+            snapshot.healthy.append(slot)
+            snapshot.before_endpoints[slot.name] = {
                 session.endpoint_id for session in sessions if session.endpoint_id
             }
-            active_by_tier[slot.name] = Counter(
+            snapshot.active_by_tier[slot.name] = Counter(
                 session.hardware.strip().upper() for session in sessions
             )
-            active_tpu[slot.name] = _count_tpu(sessions)
+            snapshot.active_tpu[slot.name] = _count_tpu(sessions)
             # Every active GPU session counts, managed or not.
-            active_gpu[slot.name] = len(sessions) - active_tpu[slot.name]
-            active_managed[slot.name] = sum(
+            snapshot.active_gpu[slot.name] = len(sessions) - snapshot.active_tpu[slot.name]
+            snapshot.active_managed[slot.name] = sum(
                 1 for session in sessions if session.name.startswith(self.session_prefix)
             )
             for session in sessions:
-                existing.add(session.name)
+                snapshot.existing.add(session.name)
                 self.register_session_account(session.name, slot.name)
-        if not healthy:
+        if not snapshot.healthy:
             self.logger.error("refusing to allocate: colab sessions failed, cap is unknown")
             raise first_transient  # type: ignore[misc]
-        configured_high_mem = resource.get("high_mem_tiers") or self.high_mem_tiers
-        high_mem_tiers = {tier.upper() for tier in configured_high_mem}
-        last_transient: ColabTransientError | None = None
-        non_transient_failure = False
-        now = self._clock()
-        rr_cursor = 0
-        if policy == "round_robin" and healthy:
-            with self._meta_lock:
-                rr_cursor = self._rr_cursor
-                self._rr_cursor += 1
-        for tier in tiers:
-            want_tier = tier.upper()
-            ordered = self._ordered_accounts(
-                healthy,
-                want_tier,
-                account_balances,
-                policy,
-                now,
-                active_counts=active_managed,
-                rr_cursor=rr_cursor,
-            )
-            for slot in ordered:
-                balance = account_balances.get(slot.name)
-                if balance is not None:
-                    floor = max(min_cu_balance, tier_floors.get(want_tier, 0.0))
-                    if floor > 0 and balance < floor:
-                        self.logger.info(
-                            "skipping %s on account %s: balance %.2f CU < floor %.2f",
-                            tier,
-                            slot.name,
-                            balance,
-                            floor,
-                        )
-                        continue
-                # A standalone driver passes its limits in the resource; a
-                # multi-account pool carries them per slot.
-                limits = {**resource_limits, **slot.tier_limits}
-                gpu_cap = slot.max_gpu
-                tpu_cap = slot.max_tpu
-                if not multi:
-                    gpu_cap = resource.get("max_account_gpu", gpu_cap)
-                    tpu_cap = resource.get("max_account_tpu", tpu_cap)
-                tier_cap = limits.get(want_tier)
-                if tier_cap is not None and active_by_tier[slot.name][want_tier] >= tier_cap:
-                    self.logger.info(
-                        "skipping %s%s: active %s sessions %s >= tier limit %s",
-                        tier,
-                        f" on account {slot.name}" if multi else "",
-                        want_tier,
-                        active_by_tier[slot.name][want_tier],
-                        tier_cap,
-                    )
-                    continue
-                if (
-                    not is_tpu_tier(tier)
-                    and gpu_cap is not None
-                    and active_gpu[slot.name] >= gpu_cap
-                ):
-                    self.logger.info(
-                        "skipping %s%s: active GPU sessions %s >= max_account_gpu %s",
-                        tier,
-                        f" on account {slot.name}" if multi else "",
-                        active_gpu[slot.name],
-                        gpu_cap,
-                    )
-                    continue
-                if is_tpu_tier(tier) and tpu_cap is not None and active_tpu[slot.name] >= tpu_cap:
-                    self.logger.info(
-                        "skipping %s%s: active TPU sessions %s >= max_account_tpu %s",
-                        tier,
-                        f" on account {slot.name}" if multi else "",
-                        active_tpu[slot.name],
-                        tpu_cap,
-                    )
-                    continue
-                session_name = self.make_session_name(tier, existing)
-                # A failover retry on another account must get a fresh name.
-                existing.add(session_name)
-                worker_id = self.build_worker_id(worker_prefix, tier, session_name, resource)
-                high_mem = (not is_tpu_tier(tier)) and (want_tier in high_mem_tiers)
-                try:
-                    slot.cli.create_session(session_name, tier, high_mem=high_mem)
-                except ColabTransientError as exc:
-                    self._handle_create_failure(
-                        slot, session_name, tier, before_endpoints[slot.name]
-                    )
-                    if not multi:
-                        raise
-                    self.logger.warning(
-                        "transient colab error for tier %s on account %s: %s; trying next account",
-                        tier,
-                        slot.name,
-                        redact(str(exc)),
-                    )
-                    last_transient = exc
-                    continue
-                except Exception as exc:
-                    self._handle_create_failure(
-                        slot, session_name, tier, before_endpoints[slot.name]
-                    )
-                    if _is_allocation_failure(exc):
-                        self._note_account_tier_failure(slot.name, tier)
-                        if multi:
-                            self.logger.info(
-                                "allocation failed for tier %s on account %s (%s); trying next",
-                                tier,
-                                slot.name,
-                                redact(str(exc)),
-                            )
-                        else:
-                            self.logger.info(
-                                "allocation failed for tier %s (%s); trying next tier",
-                                tier,
-                                redact(str(exc)),
-                            )
-                        continue
-                    non_transient_failure = True
-                    self.logger.error(
-                        "colab new failed for tier %s on account %s: %s",
-                        tier,
-                        slot.name,
-                        redact(str(exc)),
-                    )
-                    if multi:
-                        self._note_account_tier_failure(slot.name, tier)
-                        continue
-                    return None
-                self._clear_account_tier_failure(slot.name, tier)
-                # Registered before bootstrap so every later call, including a
-                # failed-bootstrap stop, reaches the owning account.
-                self.register_session_account(session_name, slot.name)
-                queues = self.resolve_queues_for_tier(resource, tier, queue_name)
-                try:
-                    self._bootstrap(
-                        session_name=session_name,
-                        worker_id=worker_id,
-                        tier=tier,
-                        queues=queues,
-                        task_id=task_id or "",
-                        cli=slot.cli,
-                    )
-                except Exception as exc:
-                    self.logger.error(
-                        "bootstrap failed for %s: %s",
-                        session_name,
-                        redact(str(exc)),
-                    )
-                    try:
-                        self.spin_down_worker(session_name)
-                    except Exception as cleanup_exc:
-                        self.logger.error(
-                            "failed to clean up %s after bootstrap error: %s",
-                            session_name,
-                            redact(str(cleanup_exc)),
-                        )
-                    if isinstance(exc, ColabTransientError):
-                        raise
-                    non_transient_failure = True
-                    if multi:
-                        continue
-                    return None
-                self.keepalive_manager.start(session_name)
-                created_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                meta = {
-                    "session_name": session_name,
-                    "worker_id": worker_id,
-                    "tier": tier,
-                    "accelerator_type": "tpu" if is_tpu_tier(tier) else "gpu",
-                    "created_at_utc": created_at_utc,
-                    "queues": list(queues),
-                    "task_id": task_id or "",
-                    "account": slot.name,
-                    "pool": (resource or {}).get("pool_name"),
-                }
-                with self._meta_lock:
-                    self.last_metadata = dict(meta)
-                    self._metadata_by_session[session_name] = dict(meta)
-                target = (
-                    (session_name, tier, slot.name, worker_id)
-                    if multi
-                    else (
-                        session_name,
-                        tier,
-                        worker_id,
-                    )
+        return snapshot
+
+    def _account_admits_tier(
+        self,
+        slot: _AccountSlot,
+        tier: str,
+        policy: _AllocationPolicy,
+        snapshot: _AccountSnapshot,
+    ) -> bool:
+        """Check one account's balance, tier cap, and accelerator-family cap."""
+        multi = self.is_multi_account
+        want_tier = tier.upper()
+        balance = policy.account_balances.get(slot.name)
+        if balance is not None:
+            floor = max(policy.min_cu_balance, policy.tier_floors.get(want_tier, 0.0))
+            if floor > 0 and balance < floor:
+                self.logger.info(
+                    "skipping %s on account %s: balance %.2f CU < floor %.2f",
+                    tier,
+                    slot.name,
+                    balance,
+                    floor,
                 )
-                if multi:
-                    self.logger.info(
-                        "allocated %s tier %s account %s worker %s",
-                        *target,
-                    )
-                else:
-                    self.logger.info("allocated %s tier %s worker %s", *target)
-                return session_name
-        if last_transient is not None and not non_transient_failure:
-            raise last_transient
-        self.logger.error("all accelerator tiers failed allocation: %s", ", ".join(tiers))
-        return None
+                return False
+        # A standalone driver passes its limits in the resource; a multi-account
+        # pool carries them per slot.
+        limits = {**policy.resource_limits, **slot.tier_limits}
+        gpu_cap, tpu_cap = slot.max_gpu, slot.max_tpu
+        if not multi:
+            gpu_cap = policy.resource.get("max_account_gpu", gpu_cap)
+            tpu_cap = policy.resource.get("max_account_tpu", tpu_cap)
+        tier_cap = limits.get(want_tier)
+        if tier_cap is not None and snapshot.active_by_tier[slot.name][want_tier] >= tier_cap:
+            self.logger.info(
+                "skipping %s%s: active %s sessions %s >= tier limit %s",
+                tier,
+                f" on account {slot.name}" if multi else "",
+                want_tier,
+                snapshot.active_by_tier[slot.name][want_tier],
+                tier_cap,
+            )
+            return False
+        suffix = f" on account {slot.name}" if multi else ""
+        if (
+            not is_tpu_tier(tier)
+            and gpu_cap is not None
+            and snapshot.active_gpu[slot.name] >= gpu_cap
+        ):
+            self.logger.info(
+                "skipping %s%s: active GPU sessions %s >= max_account_gpu %s",
+                tier,
+                suffix,
+                snapshot.active_gpu[slot.name],
+                gpu_cap,
+            )
+            return False
+        if is_tpu_tier(tier) and tpu_cap is not None and snapshot.active_tpu[slot.name] >= tpu_cap:
+            self.logger.info(
+                "skipping %s%s: active TPU sessions %s >= max_account_tpu %s",
+                tier,
+                suffix,
+                snapshot.active_tpu[slot.name],
+                tpu_cap,
+            )
+            return False
+        return True
+
+    def _allocate_on_account(
+        self,
+        *,
+        slot: _AccountSlot,
+        session_name: str,
+        tier: str,
+        worker_id: str,
+        resource: dict,
+        queue_name: str,
+        task_id: str,
+        before_endpoints: set[str],
+        high_mem: bool,
+    ) -> _AllocationAttempt:
+        """Create and bootstrap one session; classify failures for the retry loop."""
+        try:
+            slot.cli.create_session(session_name, tier, high_mem=high_mem)
+        except ColabTransientError as exc:
+            self._handle_create_failure(slot, session_name, tier, before_endpoints)
+            return _AllocationAttempt(failure="transient", error=exc)
+        except Exception as exc:
+            self._handle_create_failure(slot, session_name, tier, before_endpoints)
+            kind = "allocation" if _is_allocation_failure(exc) else "create"
+            return _AllocationAttempt(failure=kind, error=exc)
+        self._clear_account_tier_failure(slot.name, tier)
+        # Register before bootstrap so even failed-bootstrap cleanup reaches the
+        # account that owns the new session.
+        self.register_session_account(session_name, slot.name)
+        queues = self.resolve_queues_for_tier(resource, tier, queue_name)
+        try:
+            self._bootstrap(
+                session_name=session_name,
+                worker_id=worker_id,
+                tier=tier,
+                queues=queues,
+                task_id=task_id or "",
+                cli=slot.cli,
+            )
+        except Exception as exc:
+            self.logger.error("bootstrap failed for %s: %s", session_name, redact(str(exc)))
+            try:
+                self.spin_down_worker(session_name)
+            except Exception as cleanup_exc:
+                self.logger.error(
+                    "failed to clean up %s after bootstrap error: %s",
+                    session_name,
+                    redact(str(cleanup_exc)),
+                )
+            if isinstance(exc, ColabTransientError):
+                raise
+            return _AllocationAttempt(failure="bootstrap", error=exc)
+        self.keepalive_manager.start(session_name)
+        meta = {
+            "session_name": session_name,
+            "worker_id": worker_id,
+            "tier": tier,
+            "accelerator_type": "tpu" if is_tpu_tier(tier) else "gpu",
+            "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "queues": list(queues),
+            "task_id": task_id or "",
+            "account": slot.name,
+            "pool": (resource or {}).get("pool_name"),
+        }
+        with self._meta_lock:
+            self.last_metadata = dict(meta)
+            self._metadata_by_session[session_name] = dict(meta)
+        if self.is_multi_account:
+            self.logger.info(
+                "allocated %s tier %s account %s worker %s",
+                session_name,
+                tier,
+                slot.name,
+                worker_id,
+            )
+        else:
+            self.logger.info("allocated %s tier %s worker %s", session_name, tier, worker_id)
+        return _AllocationAttempt(session_name=session_name)
+
+    def _record_failed_attempt(
+        self,
+        attempt: _AllocationAttempt,
+        slot: _AccountSlot,
+        tier: str,
+        failures: _AllocationFailures,
+    ) -> bool:
+        """Log and account for a failure; return whether allocation may continue."""
+        multi = self.is_multi_account
+        error = attempt.error
+        assert error is not None
+        if attempt.failure == "transient":
+            if not multi:
+                raise error
+            self.logger.warning(
+                "transient colab error for tier %s on account %s: %s; trying next account",
+                tier,
+                slot.name,
+                redact(str(error)),
+            )
+            failures.last_transient = error
+            return True
+        if attempt.failure == "allocation":
+            self._note_account_tier_failure(slot.name, tier)
+            if multi:
+                self.logger.info(
+                    "allocation failed for tier %s on account %s (%s); trying next",
+                    tier,
+                    slot.name,
+                    redact(str(error)),
+                )
+            else:
+                self.logger.info(
+                    "allocation failed for tier %s (%s); trying next tier",
+                    tier,
+                    redact(str(error)),
+                )
+            return True
+        failures.non_transient = True
+        if attempt.failure == "create":
+            self.logger.error(
+                "colab new failed for tier %s on account %s: %s",
+                tier,
+                slot.name,
+                redact(str(error)),
+            )
+            if multi:
+                self._note_account_tier_failure(slot.name, tier)
+                return True
+        return multi
 
     def _handle_create_failure(
         self,

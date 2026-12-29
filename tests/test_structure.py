@@ -12,6 +12,7 @@ from clearml_colab_autoscaler import (
     common,
     driver,
     orphan_watch,
+    policy,
     recovery,
     scaler,
     spinup,
@@ -26,6 +27,7 @@ SPLIT_MODULES = [
     "bootstrap",
     "common",
     "orphan_watch",
+    "policy",
     "recovery",
     "spinup",
     "state",
@@ -65,6 +67,8 @@ def test_scaler_reexports_point_at_the_extracted_definitions() -> None:
     assert issubclass(scaler.ColabPoolScaler, upgrade.UpgradeMixin)
     assert issubclass(scaler.ColabPoolScaler, spinup.AsyncSpinUpMixin)
     assert issubclass(scaler.ColabPoolScaler, usage.UsageMixin)
+    assert issubclass(scaler.ColabPoolScaler, policy.PolicyMixin)
+    assert scaler.PREEMPT_REASON == policy.PREEMPT_REASON
     # Internal helpers the tests call directly still live on the scaler.
     for name in (
         "_recover_stopped_worker_tasks",
@@ -90,7 +94,7 @@ def test_the_split_modules_are_dressed_for_contributors() -> None:
         return len((ROOT / name).read_text().splitlines())
 
     # The point of the split: no module carries the whole scheduler anymore.
-    assert lines("scaler.py") < 1400
+    assert lines("scaler.py") < 1150
     assert lines("driver.py") < 1200
     for name in SPLIT_MODULES:
         assert (ROOT / f"{name}.py").read_text().startswith('"""'), name

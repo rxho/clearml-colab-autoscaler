@@ -479,6 +479,16 @@ class ScalerConfig:
         return resolved
 
     def validate(self) -> None:
+        """Normalize and validate each configuration domain."""
+        self._validate_accounts()
+        self._validate_scheduler()
+        self._validate_worker()
+        self._validate_observability()
+        # Pool validation runs last: it must see the normalized upgrade tiers.
+        self._validate_pools()
+
+    def _validate_accounts(self) -> None:
+        """Validate account selection, identity, isolation, and account caps."""
         self.account_selection_policy = self.account_selection_policy.strip().lower()
         if self.account_selection_policy not in {"highest_balance", "priority", "round_robin"}:
             raise ConfigError(
@@ -511,6 +521,9 @@ class ScalerConfig:
             ]
             if len(credentials) != len(set(credentials)):
                 raise ConfigError("enabled accounts must use unique credentials_file values")
+
+    def _validate_scheduler(self) -> None:
+        """Validate queue scheduling, recovery, cost floors, and upgrade policy."""
         if not self.session_prefix or ":" in self.session_prefix or "/" in self.session_prefix:
             raise ConfigError("session_prefix must be non-empty and must not contain ':' or '/'")
         if not self.workers_prefix or ":" in self.workers_prefix or "/" in self.workers_prefix:
@@ -554,13 +567,43 @@ class ScalerConfig:
         )
         if self.min_cu_balance < 0:
             raise ConfigError("min_cu_balance must be >= 0")
-        for label, pct in (
-            ("underutil_gpu_pct", self.underutil_gpu_pct),
-            ("underutil_power_pct", self.underutil_power_pct),
-        ):
-            pct = float(pct)
-            if not 0 <= pct <= 100:
-                raise ConfigError(f"{label} must be between 0 and 100")
+
+        self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
+        if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
+            raise ConfigError(
+                "orphan_recovery_mode must be one of clone_if_progress, always_clone, reset"
+            )
+
+        self.tier_min_cu_balance = _normalize_rates(self.tier_min_cu_balance, "tier_min_cu_balance")
+
+        self.upgrade_from_tiers = [tier.upper() for tier in self.upgrade_from_tiers]
+        self.upgrade_to_tiers = [tier.upper() for tier in self.upgrade_to_tiers]
+        _require_name("upgrade_queue", self.upgrade_queue)
+        _require_name("upgrade_tag", self.upgrade_tag)
+        for tier in self.upgrade_from_tiers + self.upgrade_to_tiers:
+            _require_name("upgrade tier", tier)
+        _require_positive(
+            "upgrade_probe_interval_seconds",
+            self.upgrade_probe_interval_seconds,
+            "upgrade_min_runtime_seconds",
+            self.upgrade_min_runtime_seconds,
+            "upgrade_stop_grace_seconds",
+            self.upgrade_stop_grace_seconds,
+            "upgrade_verify_seconds",
+            self.upgrade_verify_seconds,
+        )
+
+    def _validate_worker(self) -> None:
+        """Validate worker runtimes, data prefetch, and timeout invariants."""
+        if self.orphan_cleanup_delay_seconds < 0:
+            raise ConfigError("orphan_cleanup_delay_seconds must be >= 0")
+        if self.ghost_worker_grace_seconds < 0:
+            raise ConfigError("ghost_worker_grace_seconds must be >= 0")
+        if self.max_orphan_recoveries < 1:
+            raise ConfigError("max_orphan_recoveries must be >= 1")
+        if self.keepalive_max_consecutive_misses < 1:
+            raise ConfigError("keepalive max_consecutive_misses must be >= 1")
+
         if self.data_min_free_gb < 0:
             raise ConfigError("data_min_free_gb must be >= 0")
         if not 0 <= self.data_min_free_pct < 100:
@@ -578,12 +621,38 @@ class ScalerConfig:
             raise ConfigError("max_account_tpu must be >= 0")
         if self.create_request_timeout_seconds <= 0:
             raise ConfigError("create_request_timeout_seconds must be > 0")
-        if self.orphan_cleanup_delay_seconds < 0:
-            raise ConfigError("orphan_cleanup_delay_seconds must be >= 0")
-        if self.ghost_worker_grace_seconds < 0:
-            raise ConfigError("ghost_worker_grace_seconds must be >= 0")
-        if self.max_orphan_recoveries < 1:
-            raise ConfigError("max_orphan_recoveries must be >= 1")
+
+        try:
+            validate_keepalive_timeouts(
+                os_timeout=self.keepalive_os_timeout_seconds,
+                exec_timeout=self.keepalive_exec_timeout_seconds,
+                rotate_sec=self.keepalive_rotate_seconds,
+                tick_sec=self.keepalive_tick_seconds,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+
+        self.tier_tdp_watts = _normalize_rates(self.tier_tdp_watts, "tier_tdp_watts")
+        self.tier_cu_per_hour = _normalize_rates(self.tier_cu_per_hour, "tier_cu_per_hour")
+
+        if not (self.bootstrap_os_timeout_seconds > self.bootstrap_exec_timeout_seconds > 0):
+            raise ConfigError(
+                "bootstrap timeout invariant violated: "
+                "os_timeout > exec_timeout > 0 "
+                f"({self.bootstrap_os_timeout_seconds} > "
+                f"{self.bootstrap_exec_timeout_seconds})"
+            )
+
+    def _validate_observability(self) -> None:
+        """Validate monitor thresholds and HTTP alert delivery."""
+        for label, pct in (
+            ("underutil_gpu_pct", self.underutil_gpu_pct),
+            ("underutil_power_pct", self.underutil_power_pct),
+        ):
+            pct = float(pct)
+            if not 0 <= pct <= 100:
+                raise ConfigError(f"{label} must be between 0 and 100")
+
         if not 0 <= self.metrics_port <= 65535:
             raise ConfigError("metrics_port must be between 0 and 65535")
         if self.health_stale_seconds <= 0:
@@ -598,48 +667,6 @@ class ScalerConfig:
             raise ConfigError("webhook_cooldown_seconds must be >= 0")
         if self.webhook_timeout_seconds <= 0:
             raise ConfigError("webhook_timeout_seconds must be > 0")
-        self.orphan_recovery_mode = str(self.orphan_recovery_mode).strip().lower()
-        if self.orphan_recovery_mode not in {"clone_if_progress", "always_clone", "reset"}:
-            raise ConfigError(
-                "orphan_recovery_mode must be one of clone_if_progress, always_clone, reset"
-            )
-        try:
-            validate_keepalive_timeouts(
-                os_timeout=self.keepalive_os_timeout_seconds,
-                exec_timeout=self.keepalive_exec_timeout_seconds,
-                rotate_sec=self.keepalive_rotate_seconds,
-                tick_sec=self.keepalive_tick_seconds,
-            )
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
-        self.tier_min_cu_balance = _normalize_rates(self.tier_min_cu_balance, "tier_min_cu_balance")
-        self.tier_tdp_watts = _normalize_rates(self.tier_tdp_watts, "tier_tdp_watts")
-        self.tier_cu_per_hour = _normalize_rates(self.tier_cu_per_hour, "tier_cu_per_hour")
-        self.upgrade_from_tiers = [tier.upper() for tier in self.upgrade_from_tiers]
-        self.upgrade_to_tiers = [tier.upper() for tier in self.upgrade_to_tiers]
-        _require_name("upgrade_queue", self.upgrade_queue)
-        _require_name("upgrade_tag", self.upgrade_tag)
-        for tier in self.upgrade_from_tiers + self.upgrade_to_tiers:
-            _require_name("upgrade tier", tier)
-        _require_positive(
-            "upgrade_probe_interval_seconds",
-            self.upgrade_probe_interval_seconds,
-            "upgrade_min_runtime_seconds",
-            self.upgrade_min_runtime_seconds,
-            "upgrade_stop_grace_seconds",
-            self.upgrade_stop_grace_seconds,
-            "upgrade_verify_seconds",
-            self.upgrade_verify_seconds,
-        )
-        if not (self.bootstrap_os_timeout_seconds > self.bootstrap_exec_timeout_seconds > 0):
-            raise ConfigError(
-                "bootstrap timeout invariant violated: "
-                "os_timeout > exec_timeout > 0 "
-                f"({self.bootstrap_os_timeout_seconds} > "
-                f"{self.bootstrap_exec_timeout_seconds})"
-            )
-        # Pool validation runs last: it must see the normalized upgrade tiers.
-        self._validate_pools()
 
     @staticmethod
     def _normalize_tier_limits(raw: Mapping[str, Any], label: str) -> dict[str, int]:

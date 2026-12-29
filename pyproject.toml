@@ -89,6 +89,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = [
     "clearml_colab_autoscaler.recovery",
+    "clearml_colab_autoscaler.policy",
     "clearml_colab_autoscaler.upgrade",
     "clearml_colab_autoscaler.spinup",
     "clearml_colab_autoscaler.usage",

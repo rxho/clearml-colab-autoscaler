@@ -108,6 +108,7 @@ src/clearml_colab_autoscaler/
 ├── state.py             # ScalerState，持久化到 state.json
 ├── usage.py             # 跨账号合并 CU 用量
 ├── spinup.py            # 按通道的后台分配
+├── policy.py            # pool 容量、CU 下限、lane 退避与抢占
 ├── upgrade.py           # 先获取再升级的 GPU 升级状态机
 ├── recovery.py          # 孤儿和幽灵 worker 任务恢复
 ├── monitor.py           # ClearML 监控任务和诊断

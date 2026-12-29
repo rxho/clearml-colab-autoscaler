@@ -118,6 +118,7 @@ src/clearml_colab_autoscaler/
 ├── state.py             # ScalerState, persisted to state.json
 ├── usage.py             # combined CU usage across accounts
 ├── spinup.py            # background per-lane allocations
+├── policy.py            # pool capacity, CU floors, lane backoff, and preemption
 ├── upgrade.py           # acquire-first GPU upgrade state machine
 ├── recovery.py          # orphan and ghost-worker task recovery
 ├── monitor.py           # ClearML monitor task and diagnostics

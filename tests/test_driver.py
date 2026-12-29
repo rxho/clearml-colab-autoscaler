@@ -1153,3 +1153,25 @@ def test_tier_min_cu_balance_blocks_only_the_priced_tier() -> None:
     resource["account_balances"] = {}
     driver.spin_up_worker(resource, "cml-colab", "q", "")
     assert attempted == ["G4"]
+
+
+def test_non_allocation_create_error_follows_account_failure_policy() -> None:
+    # An unexpected CLI error is not a capacity refusal. Multi-account mode
+    # isolates it to that account; standalone mode stops instead of burning
+    # through every remaining tier.
+    error = RuntimeError("local CLI crashed")
+    driver, clis = _multi_driver()
+    clis["a"].create_session.side_effect = error
+    resource = {"tier_fallback": ["L4", "T4"]}
+    result = driver.spin_up_worker(resource, "cml-colab", "q", "")
+    assert result == _last_create_name(clis["b"])
+    assert clis["a"].create_session.call_count == 1
+    assert clis["b"].create_session.call_count == 1
+    assert driver.session_metadata(result)["account"] == "b"
+
+    standalone = make_driver()
+    standalone.cli.list_sessions.return_value = []
+    standalone.cli.create_session.side_effect = error
+    assert standalone.spin_up_worker(resource, "cml-colab", "q", "") is None
+    assert standalone.cli.create_session.call_count == 1
+    assert standalone.cli.create_session.call_args.args[1] == "L4"

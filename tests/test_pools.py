@@ -388,3 +388,27 @@ def test_shared_tier_worker_is_adopted_by_the_pool_of_its_first_queue(tmp_path: 
     assert scaler._pool_name_for([], "L4") is None
     scaler.tick()
     assert scaler.state.sessions[name]["pool"] == "a"
+
+
+def test_second_queue_in_one_lane_waits_for_the_next_tick(tmp_path: Path) -> None:
+    # One dry-run plan per lane: a second queue must not trigger a duplicate
+    # allocation attempt even while the global pool still has free slots.
+    clock = Clock()
+    scaler, cli, _api = make_scaler(
+        tmp_path,
+        clock,
+        queues=[
+            _queue("q-a", [_entry(clock, "task-a", 30)]),
+            _queue("q-b", [_entry(clock, "task-b", 30)]),
+        ],
+        pools=[PoolConfig("main", ["q-a", "q-b"], ["L4", "T4"])],
+        max_workers=2,
+        enable_monitor=False,
+    )
+    scaler.dry_run = True
+    scaler.tick()
+    planned = _action(scaler, "WOULD_SPIN_UP", "q-a")
+    skipped = _action(scaler, "SKIP_COOLDOWN", "q-b")
+    assert planned is not None
+    assert skipped is not None and "already handled this tick" in skipped.detail
+    cli.create_session.assert_not_called()
